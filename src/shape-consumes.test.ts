@@ -46,6 +46,7 @@ describe("the rows each call takes", () => {
       "code_insert_after_line ← codeReadResult.path as path",
       "code_replace_lines ← codeReadResult.path as path",
       "fs_edit ← fileContent.path as path",
+      "gap_recheck ← gitLand.call_id as call_id",
       "git_commit ← codeAddImportResult.cwd as cwd",
       "git_commit ← codeInsertResult.cwd as cwd",
       "git_commit ← codeReplaceResult.cwd as cwd",
@@ -128,8 +129,9 @@ describe("the rows each call takes", () => {
   const FILLED: Record<string, (v: unknown) => boolean> = {
     cwd: (v) => v === clone && statSync(v).isDirectory() && top(v) === realpathSync(clone),
     path: (v) => typeof v === "string" && v.startsWith(`${clone}/`) && statSync(v, { throwIfNoEntry: false })?.isFile() === true,
+    call_id: (v) => typeof v === "string" && v.length > 0,
   }
-  const DECLARED: Record<string, string> = { gitWorktree: "git-worktree.ts", gitCommitResult: "git-commit.ts", gitDiff: "git-land.ts" }
+  const DECLARED: Record<string, string> = { gitWorktree: "git-worktree.ts", gitCommitResult: "git-commit.ts", gitDiff: "git-land.ts", gitLand: "git-land.ts" }
 
   it("[MUST-FAIL] each field a row fills gets what the call needs, from the row as its producer answers through the wrapper (real for reads and changes, declared for a clone, a commit and a diff)", async () => {
     for (const e of edges) expect(`${e.shape}: ${e.shape in REAL || e.shape in DECLARED}`).toBe(`${e.shape}: true`)
@@ -148,7 +150,7 @@ describe("the rows each call takes", () => {
       } else {
         const text = readFileSync(join(import.meta.dir, DECLARED[e.shape]), "utf8")
         const type = text.match(new RegExp(`\\{ shape: "${e.shape}";[^}]*\\}`))?.[0] ?? ""
-        expect(`${e.shape}: ${type}`).toMatch(new RegExp(`[;{] ${e.from}: string[;}]`))
+        expect(`${e.shape}: ${type}`).toMatch(new RegExp(`[;{] ${e.from}\\??: string[;}]`))
       }
     }
   }, 120_000)

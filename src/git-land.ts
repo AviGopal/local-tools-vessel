@@ -18,7 +18,7 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { currentProtectedList, git, protectedHits, protectedListAt, vesselGit } from "./git-commit.js";
+import { currentProtectedList, git, protectedHits, protectedListAt, vesselGit, WALK_COMMITTER_EMAIL, WALK_COMMITTER_NAME } from "./git-commit.js";
 import { AGENT_SHELL_UID, agentShellSpawn, agentWritableDir, runningAsRoot } from "./shell-privilege.js";
 import { runBounded } from "./bounded-run.js";
 import { baseHeld, baseRun, installIdentity } from "./base-cache.js";
@@ -92,8 +92,8 @@ export async function intoTrusted(cwd: string, made: Made, work: string, transpo
 }
 
 export type LandResult =
-  | { shape: "gitLand"; cwd: string; repo: string; branch: string; head: string; tree: string; changed: string[];
-      verdict_ref: string; verdict_by: string; scan: { ran: true; rules: string[] }; pushed: true }
+  | { shape: "gitLand"; cwd: string; repo: string; branch: string; base?: string; head: string; tree: string; changed: string[];
+      verdict_ref: string; verdict_by: string; call_id?: string; scan: { ran: true; rules: string[] }; pushed: true }
   | { error: string; class?: string; stderr?: string; rules?: string[]; widening?: string[]; tree?: string; head?: string; out_of_reach?: string[]; unserved?: string;
       clone?: { shape: "gitWorktree"; cwd: string; repo: string; branch: string; base: string; super_base: string; origin_url: string; head: string; tree: string } };
 
@@ -177,12 +177,13 @@ export async function landClone(cwd: string, deps: Partial<Deps> = {}): Promise<
       clone: { shape: "gitWorktree", cwd, repo: made.repo, branch: made.branch, base: made.base, super_base: made.super_base, origin_url: made.origin_url, head, tree } };
 
     // No hooks run beside the credential: an empty directory this vessel owns.
+    const base = await out(["rev-parse", origin]);
     const hooksDir = mkdtempSync(join(work, "hooks-"));
     chmodSync(hooksDir, 0o555);
     const push = await t.step(["-c", `core.hooksPath=${hooksDir}`, "push", "--quiet", made.origin_url, `refs/land/head:refs/heads/${made.branch}`],
       "the push", { credential: true, transports: d.transports });
     if ("error" in push) return { ...push, tree, head };
-    return { shape: "gitLand", cwd, repo: made.repo, branch: made.branch, head, tree, changed, verdict_ref: verdict.id, verdict_by: verdict.by,
+    return { shape: "gitLand", cwd, repo: made.repo, branch: made.branch, ...(base ? { base } : {}), head, tree, changed, verdict_ref: verdict.id, verdict_by: verdict.by,
       scan: { ran: true, rules: [] }, pushed: true };
   } finally {
     try { rmSync(work, { recursive: true, force: true }); } catch { /* a temp dir */ }
@@ -695,6 +696,8 @@ async function projectsOf(t: Trusted, files: string[], ownerOf = new Map<string,
  * owns, from processes its tests start with an env of their own too (gitAnyOwner): a test that reads such a repository
  * fails here as it fails run as root, so a check never passes only because git refused the shell user.
  */
+export type ShellCheckRun = { exit_code: number; signalled: boolean; out: string; killed: boolean; not_runnable?: boolean };
+
 export async function asShellUser(argv: string[], dir: string, stepMs = STEP_MS): Promise<{ exit_code: number; signalled: boolean; out: string; killed: boolean }> {
   const s = agentShellSpawn(argv, { PATH: process.env.PATH ?? "/usr/bin:/bin" }, tmpdir(), runningAsRoot(), { gitAnyOwner: true });
   try {
@@ -703,6 +706,40 @@ export async function asShellUser(argv: string[], dir: string, stepMs = STEP_MS)
   } finally {
     void s.done();
   }
+}
+
+let cachedNetnsProbe: { ok: boolean; exit_code: number; out: string } | undefined;
+export const resetNetNamespaceProbe = (): void => { cachedNetnsProbe = undefined; };
+
+/**
+ * Probe whether an unprivileged network namespace (`unshare -rn`) works as the shell user.
+ * `unshare -rn` MUST execute inside `setpriv` (never outside it), failing closed without host-network fallback.
+ */
+export async function probeNetNamespace(dir: string): Promise<{ ok: boolean; exit_code: number; out: string }> {
+  if (cachedNetnsProbe !== undefined) return cachedNetnsProbe;
+  const r = await asShellUser(["unshare", "-rn", "sh", "-c", 'PATH="$PATH:/usr/sbin:/sbin" ip link set lo up'], dir, 15_000);
+  const res = { ok: r.exit_code === 0 && !r.signalled && !r.killed, exit_code: r.exit_code, out: r.out };
+  if (!r.killed && !r.signalled) cachedNetnsProbe = res;
+  return res;
+}
+
+/**
+ * Run a check command as the unprivileged shell user inside an isolated network namespace with its own loopback `lo`.
+ * Refuses to fall back to the host network when `unshare -rn` or `lo` bring-up is denied (`not_runnable: true`).
+ */
+export async function asNetIsolatedShellUser(argv: string[], dir: string, stepMs = STEP_MS, netns = true): Promise<ShellCheckRun> {
+  if (!netns) return asShellUser(argv, dir, stepMs);
+  const probe = await probeNetNamespace(dir);
+  if (!probe.ok) {
+    return {
+      exit_code: probe.exit_code || 1,
+      signalled: false,
+      killed: false,
+      out: `isolated network namespace unavailable (unshare -rn failed): ${probe.out}`,
+      not_runnable: true,
+    };
+  }
+  return asShellUser(["unshare", "-rn", "sh", "-c", 'PATH="$PATH:/usr/sbin:/sbin" ip link set lo up && exec "$@"', "--", ...argv], dir, stepMs);
 }
 
 /**
@@ -723,17 +760,26 @@ async function writeOut(t: Trusted, made: Made, work: string, ref = "refs/land/h
   return dir;
 }
 
-/** The gap's test file run alone in a written-out tree as the shell user (or, with none, every test the runner finds
- * there, named with their files), judged from the runner's report into a directory made for this run: the tests the
- * report says passed, or null when the run wrote no report. */
-async function runCheck(dir: string, testFile: string | null, report_ = "report", stepMs = STEP_MS): Promise<{ passed: Set<string> | null; failed: Map<string, string>; exit_code: number; signalled: boolean; killed: boolean; out: string }> {
+/** The gap's test file run alone in a written-out tree as the shell user inside an isolated network namespace (or, with none,
+ * every test the runner finds there, named with their files), judged from the runner's report into a directory made for this run:
+ * the tests the report says passed, or null when the run wrote no report. */
+async function runCheck(
+  dir: string,
+  testFile: string | null,
+  report_ = "report",
+  stepMs = STEP_MS,
+  shellRunner: (argv: string[], cwd: string, stepMs?: number) => Promise<ShellCheckRun> = (argv, cwd, ms) => asNetIsolatedShellUser(argv, cwd, ms, true),
+): Promise<{ passed: Set<string> | null; failed: Map<string, string>; exit_code: number; signalled: boolean; killed: boolean; out: string; not_runnable?: boolean }> {
   // Judged from the runner's own report, not from its output, which the tested code shares: a run that exits before the
   // runner reports leaves no report, and does not pass. The report's directory is the same for every run of this tree,
   // so an earlier run's report is removed first: a run again that wrote none would otherwise be read as the earlier one.
   const report = join(agentWritableDir(`${dir}-${report_}`), "junit.xml");
   rmSync(report, { force: true });
-  const r = await asShellUser([realpathSync(process.execPath), "test", ...(testFile === null ? [] : [`./${testFile}`]), "--timeout", "20000",
+  const r = await shellRunner([realpathSync(process.execPath), "test", ...(testFile === null ? [] : [`./${testFile}`]), "--timeout", "20000",
     "--reporter=junit", `--reporter-outfile=${report}`], dir, stepMs);
+  if (r.not_runnable) {
+    return { ...r, passed: null, failed: new Map() };
+  }
   const read = existsSync(report) ? reportOf(readFileSync(report, "utf8"), testFile === null) : null;
   return { ...r, passed: read?.passed ?? null, failed: read?.failed ?? new Map() };
 }
@@ -792,16 +838,19 @@ async function suiteRuns(dir: string | { why: string }, base: string | { why: st
     status: "bound" as const, run, ms: stepMs, elapsed_ms, reported: r.out.replace(/\x1b\[[0-9;]*m/g, "").split("\n").filter((l) => /^\((pass|fail)\) /.test(l)).length });
   let base_cached = key !== undefined && baseHeld(key);
   let { r: b, ms: base_ms } = await timedRun(base, key);
+  if (b.not_runnable) return { why: b.out || "the suite's run on the base could not run in isolation" };
   if (b.killed) return stopped("base", b, base_ms);
   if (b.passed === null) return { why: "the suite's run on the base wrote no report" };
   let tree_cached = treeKey !== undefined && baseHeld(treeKey);
   let { r, ms: tree_ms } = await timedRun(dir, treeKey);
+  if (r.not_runnable) return { why: r.out || "the suite's run on the tree could not run in isolation" };
   if (r.killed) return stopped("tree", r, tree_ms);
   if (r.passed === null) return { why: "the suite's run on the tree wrote no report" };
   const tree_rerun = tree_cached && [...b.passed].some((n) => !r.passed!.has(n));
   if (tree_rerun) {
     ({ r, ms: tree_ms } = await timedRun(dir, treeKey, true));
     tree_cached = false;
+    if (r.not_runnable) return { why: r.out || "the suite's run on the tree could not run in isolation" };
     if (r.killed) return stopped("tree", r, tree_ms);
     if (r.passed === null) return { why: "the suite's run on the tree wrote no report" };
   }
@@ -810,6 +859,7 @@ async function suiteRuns(dir: string | { why: string }, base: string | { why: st
   if (base_rerun) {
     ({ r: b, ms: base_ms } = await timedRun(base, key, true));
     base_cached = false;
+    if (b.not_runnable) return { why: b.out || "the suite's run on the base could not run in isolation" };
     if (b.killed) return stopped("base", b, base_ms);
     if (b.passed === null) return { why: "the suite's run on the base wrote no report" };
   }
@@ -875,6 +925,9 @@ async function operationalGapCheck(dir: string, gap: GapRef, changed: string,
   for (const tf of testFiles) {
     if (!existsSync(join(opBase, tf))) continue;
     const b = await runCheck(opBase, tf, "op-clean");
+    if (b.not_runnable) {
+      return { gap_id: gap.gap_id, test_file: testLabel, ran: false, passed: false, why: b.out };
+    }
     if (b.killed || b.signalled || b.passed === null) {
       return { gap_id: gap.gap_id, test_file: testLabel, ran: false, passed: false, why: `the clean base test run was inconclusive for ${tf}` };
     }
@@ -892,6 +945,9 @@ async function operationalGapCheck(dir: string, gap: GapRef, changed: string,
   let redOnBase = false;
   for (const tf of testFiles) {
     const b = await runCheck(opBase, tf, "op-base");
+    if (b.not_runnable) {
+      return { gap_id: gap.gap_id, test_file: testLabel, ran: false, passed: false, why: b.out };
+    }
     if (b.killed) {
       return { gap_id: gap.gap_id, test_file: testLabel, ran: false, passed: false, why: `the test run on the base timed out before reporting for ${tf}` };
     }
@@ -929,6 +985,9 @@ async function operationalGapCheck(dir: string, gap: GapRef, changed: string,
   let exit_code = 0;
   for (const tf of testFiles) {
     const r = await runCheck(dir, tf, "op-tree");
+    if (r.not_runnable) {
+      return { gap_id: gap.gap_id, test_file: testLabel, ran: false, passed: false, why: r.out };
+    }
     const tfReg = r.passed === null ? [] : [...(beforeClean.get(tf) ?? [])].filter((n) => !r.passed!.has(n));
     regressed.push(...tfReg);
     const ok = !r.killed && r.passed !== null && r.passed.size > 0 && r.exit_code === 0 && !r.signalled && tfReg.length === 0;
@@ -1023,12 +1082,14 @@ async function gapCheck(t: Trusted, repo: string, dir: string | { why: string },
       truncated: s.truncated, regressed: s.regressed };
   }
   const b = await runCheck(base, gap.test_file);
+  if (b.not_runnable) return { ...id, ran: false, passed: false, why: b.out };
   if (b.passed === null) return { ...id, ran: false, passed: false, why: "the test run on the base wrote no report" };
   const before = b.passed;
   const red = gap.only_tests.length === 0 ? b.exit_code !== 0 : gap.only_tests.some((n) => !before.has(n));
   if (!red) return { ...id, ran: false, passed: false, why: "the gap's test already passes on the base", base: baseRead(b, gap.only_tests, (x, n) => x === n) };
   const r = await runCheck(dir, gap.test_file);
   const tail = { exit_code: r.exit_code, out: keptCheckOut(r.out, CHECK_OUT_MAX), truncated: r.out.length > CHECK_OUT_MAX };
+  if (r.not_runnable) return { ...id, ran: false, passed: false, why: r.out };
   if (r.passed === null) return { ...id, ran: true, passed: false, ...tail, out: `the test run wrote no report\n${tail.out}`, regressed: [] };
   const passed = r.passed;
   const named = gap.only_tests.length === 0 ? r.exit_code === 0 : gap.only_tests.every((n) => passed.has(n));
@@ -1109,6 +1170,7 @@ export async function gapCheckAt(q: GapCheckAsk, opts: { source?: string; transp
     if (!existsSync(join(dir, q.test_file))) return no(`${q.test_file} is not in the tree at ${q.ref}`, at);
     const r = await (opts.run ?? runCheck)(dir, q.test_file);
     const kept = { out: r.out.slice(-GAP_CHECK_OUT_MAX), truncated: r.out.length > GAP_CHECK_OUT_MAX };
+    if (r.not_runnable) return no(r.out || "the test run could not run in isolation", { ...at, out: kept.out });
     if (r.killed) return no(`the test run did not finish within the step bound (${STEP_MS} ms)`, { ...at, out: kept.out });
     if (r.passed === null) return no("the test run wrote no report", { ...at, out: kept.out });
     const passed = r.passed;
@@ -1213,5 +1275,426 @@ export async function diffClone(cwd: string, made: Made, transports: string[] = 
   } finally {
     try { rmSync(work, { recursive: true, force: true }); } catch { /* a temp dir */ }
     console.log(`[git_diff] ${steps.map(([s, ms]) => `${s}=${ms}ms`).join(" ")} total=${Math.round(performance.now() - t0)}ms`);
+  }
+}
+
+export type GapObservation =
+  | {
+      shape: "gapObservation";
+      gap_id: string;
+      repo: string;
+      call_id: string;
+      land_call_id: string;
+      base: string;
+      commit: string;
+      on_branch: boolean;
+      range_is_walks: boolean;
+      before: "failed" | "passed" | "not_reproduced" | "not_runnable";
+      after: "failed" | "passed" | "not_runnable";
+      check_files_untouched: boolean;
+      named: string[];
+    }
+  | { error: string; call_id: string; transient?: boolean };
+
+function parseGapCheckSpec(g: Row): { gap: GapRef; protectedFiles: string[] } | { error: string } {
+  const meta = g.meta as {
+    evidence_resolve?: { shape?: unknown; input?: Record<string, unknown> };
+    regression?: unknown;
+    sources?: unknown;
+    protected_files?: unknown;
+  } | undefined;
+  const evidence = meta?.evidence_resolve;
+  const input = evidence?.input ?? {};
+  const suite = evidence?.shape === "test_suite" && typeof input.vessel === "string" && input.vessel !== "" && input.test_file === undefined;
+  const sources = meta?.sources;
+  const lever = Array.isArray(sources) && sources.length > 0 ? sources.map(String).join(", ") : undefined;
+  const protectedFiles = Array.isArray(meta?.protected_files) ? meta.protected_files.map(String) : [];
+  if (!suite && (typeof input.test_file !== "string" || input.test_file === "")) {
+    if (evidence === undefined && meta?.regression === undefined && typeof g.category === "string" && g.category !== "" && !["failing_test", "typecheck_error"].includes(g.category)) {
+      return { gap: { gap_id: String(g.gap_id), operational: true, only_tests: [], ...(lever ? { lever } : {}) }, protectedFiles };
+    }
+    return { error: `gap ${String(g.gap_id)} names no test file` };
+  }
+  const testFile = suite ? undefined : String(input.test_file);
+  if (testFile !== undefined && !RELATIVE(testFile)) {
+    return { error: `gap ${String(g.gap_id)} has invalid test_file path` };
+  }
+  return {
+    gap: {
+      gap_id: String(g.gap_id),
+      ...(suite ? { vessel: String(input.vessel).replace(/^repos\//, "") } : { test_file: testFile }),
+      only_tests: [input.only_tests ?? []].flat().map(String),
+      ...(lever ? { lever } : {}),
+    },
+    protectedFiles,
+  };
+}
+
+/**
+ * Counterfactual re-observation of a landed `git_land` change (`enablement-credit §§4-5`).
+ * Re-derives provenance from git and re-runs the detector gap's check on scrubbed `base` and `commit` trees
+ * inside isolated network namespaces (`unshare -rn`), returning raw `gapObservation` facts.
+ */
+export async function recheckGap(
+  callId: string,
+  selectionRef: string | undefined,
+  deps: Partial<Deps> & {
+    sourceRoot?: string;
+    runShell?: (argv: string[], dir: string, stepMs?: number) => Promise<ShellCheckRun>;
+  } = {},
+): Promise<GapObservation> {
+  if (!callId) return { error: "call_id is required", call_id: "" };
+  const rows = deps.rows ?? readRows;
+  const transports = deps.transports ?? DEFAULTS.transports;
+  const shellRunner = deps.runShell ?? ((argv: string[], dir: string, ms?: number) => asNetIsolatedShellUser(argv, dir, ms, true));
+
+  const hops = await rows({ shape: "hop", where: { call_id: callId } });
+  if (!Array.isArray(hops)) return { error: `${hops.error} (call_id ${callId})`, call_id: callId, transient: true };
+  const landEnded = hops.find((h) => h.role === "walk" && h.phase === "ended" && (h.pointer_type === undefined || h.pointer_type === "git_land"));
+  const landStarted = hops.find((h) => h.role === "walk" && h.phase === "started" && h.pointer_type === "git_land");
+  if (!landEnded || !landStarted) {
+    return { error: `no ended git_land hop found for call_id ${callId}`, call_id: callId };
+  }
+  const landOut = (landEnded.output ?? {}) as Record<string, unknown>;
+  const commit = String(landOut.head ?? "");
+  const repo = String(landOut.repo ?? "");
+  const cwd = String(landOut.cwd ?? "");
+  if (!SHA.test(commit) || !NAME.test(repo)) {
+    return { error: `git_land hop for ${callId} lacks valid head or repo`, call_id: callId };
+  }
+
+  let base = typeof landOut.base === "string" && SHA.test(landOut.base) ? landOut.base : "";
+  if (!base && cwd) {
+    const wtRows = await rows({ shape: "gitWorktree", where: { cwd } });
+    if (Array.isArray(wtRows)) {
+      const wt = wtRows.filter((r) => r.role === "walk" && typeof r.base === "string" && SHA.test(String(r.base)))
+        .sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0)).at(-1);
+      if (wt) base = String(wt.base);
+    }
+  }
+  if (!SHA.test(base)) {
+    return { error: `cannot determine pre-land base sha for call_id ${callId}`, call_id: callId };
+  }
+
+  // Resolve the root gap exclusively from detector rows, never walk-written rows (§4).
+  const lookupSelRef = selectionRef ?? (typeof landStarted.selection_ref === "string" ? landStarted.selection_ref : undefined);
+  if (!lookupSelRef) return { error: `no selection_ref for gap_recheck (${callId})`, call_id: callId };
+  const selRows = await rows({ ids: [lookupSelRef] });
+  if (!Array.isArray(selRows)) return { error: `${selRows.error} (${callId})`, call_id: callId, transient: true };
+  const rootId = selRows[0]?.root;
+  if (typeof rootId !== "string") return { error: `selection ${lookupSelRef} names no root (${callId})`, call_id: callId };
+  const rootRowsFound = await rows({ ids: [rootId] });
+  if (!Array.isArray(rootRowsFound)) return { error: `${rootRowsFound.error} (${callId})`, call_id: callId, transient: true };
+  const initialRoot = rootRowsFound[0];
+  if (!initialRoot || initialRoot.shape !== "gap" || initialRoot.role !== "detector" || initialRoot.gap_id === undefined) {
+    return { error: `root ${rootId} is not a detector gap (${callId})`, call_id: callId };
+  }
+  const gapId = String(initialRoot.gap_id);
+  const allGapRows = await rows({ shape: "gap", where: { gap_id: gapId } });
+  if (!Array.isArray(allGapRows)) return { error: `${allGapRows.error} (${callId})`, call_id: callId, transient: true };
+  const detectorRows = allGapRows
+    .filter((r) => r.shape === "gap" && r.role === "detector" && String(r.gap_id) === gapId)
+    .sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0));
+  const latestGap = detectorRows.at(-1);
+  if (!latestGap) return { error: `no detector gap row for ${gapId} (${callId})`, call_id: callId };
+  if (typeof latestGap.repo === "string" && latestGap.repo !== "" && latestGap.repo !== repo) {
+    return { error: `gap ${gapId} repo ${latestGap.repo} does not match landed repo ${repo} (${callId})`, call_id: callId };
+  }
+  const parsed = parseGapCheckSpec(latestGap);
+  if ("error" in parsed) return { error: `${parsed.error} (${callId})`, call_id: callId };
+  const { gap, protectedFiles } = parsed;
+  if (gap.vessel !== undefined && gap.vessel !== repo) {
+    return { error: `gap ${gapId} suite belongs to ${gap.vessel}, not ${repo} (${callId})`, call_id: callId };
+  }
+  const named = gap.only_tests.length > 0 ? gap.only_tests : gap.test_file ? [gap.test_file] : [];
+
+  // Verify branch and origin.
+  const repoRows = await rows({ shape: "repository", where: { repo } });
+  if (!Array.isArray(repoRows)) return { error: `${repoRows.error} (${callId})`, call_id: callId, transient: true };
+  const ownedRepo = repoRows.filter((r) => r.role === "owner").sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0)).at(-1);
+  const branch = ownedRepo !== undefined && ownedRepo.retired !== true && typeof ownedRepo.branch === "string" && ownedRepo.branch !== ""
+    ? ownedRepo.branch
+    : typeof landOut.branch === "string" && landOut.branch !== "" ? landOut.branch : "";
+  if (!BRANCH.test(branch) || branch.split("/").includes("..")) return { error: `no working branch for ${repo} (${callId})`, call_id: callId };
+
+  // Verify the episode contains an ended git_commit hop matching commit, using scoped queries only.
+  const gapEpisodeIds = new Set(detectorRows.map((r) => r.id));
+  const landSelId = String(landStarted.selection_ref ?? "");
+  const selBatches = await Promise.all([
+    ...detectorRows.map((g) => rows({ shape: "selection", where: { root: g.id } })),
+    ...(landSelId ? [rows({ ids: [landSelId] })] : []),
+  ]);
+  for (const batch of selBatches) {
+    if (!Array.isArray(batch)) return { error: `${batch.error} (${callId})`, call_id: callId, transient: true };
+  }
+  const episodeSels = (selBatches as Row[][]).flat();
+  const inEpisode = (s: Row): boolean =>
+    (typeof s.root === "string" && gapEpisodeIds.has(s.root)) ||
+    [s.pool_refs, s.input_refs].flat().map(String).some((id) => gapEpisodeIds.has(id));
+  const episodeSelIds = new Set(episodeSels.filter(inEpisode).map((s) => s.id));
+
+  const commitStartedBatches = await Promise.all(
+    [...episodeSelIds].map((sid) => rows({ shape: "hop", where: { selection_ref: sid, pointer_type: "git_commit", phase: "started" } })),
+  );
+  for (const batch of commitStartedBatches) {
+    if (!Array.isArray(batch)) return { error: `${batch.error} (${callId})`, call_id: callId, transient: true };
+  }
+  const commitCallIds = new Set(
+    (commitStartedBatches as Row[][]).flat()
+      .filter((h) => h.role === "walk" && episodeSelIds.has(String(h.selection_ref)))
+      .map((h) => String(h.call_id)),
+  );
+  const commitEndedBatches = await Promise.all(
+    [...commitCallIds].map((cid) => rows({ shape: "hop", where: { call_id: cid, phase: "ended" } })),
+  );
+  for (const batch of commitEndedBatches) {
+    if (!Array.isArray(batch)) return { error: `${batch.error} (${callId})`, call_id: callId, transient: true };
+  }
+  const commitEnded = (commitEndedBatches as Row[][]).flat();
+  const commitHopMatch = episodeSelIds.has(landSelId) && commitEnded.some(
+    (h) => h.role === "walk" && commitCallIds.has(String(h.call_id)) && String((h.output as Record<string, unknown> | undefined)?.sha ?? "") === commit,
+  );
+
+  // Fetch origin into a trusted bare temp repo.
+  const source = deps.sourceRoot
+    ? join(deps.sourceRoot, repo)
+    : repo === "super" ? containmentZones(process.env).supers[0] ?? "" : join(containmentZones(process.env).clones, repo);
+  const originUrlRes = source ? await git(["-C", source, "config", "--get", "remote.origin.url"], tmpdir()) : { exit_code: 1, stdout: "", stderr: "" };
+  const originUrl = originUrlRes.exit_code === 0 ? originUrlRes.stdout.trim() : "";
+  if (!originUrl) return { error: `${repo} has no origin on this node (${callId})`, call_id: callId, transient: true };
+
+  const work = mkdtempSync(join(tmpdir(), "gap-recheck-"));
+  try {
+    chmodSync(work, 0o711);
+    const bare = join(work, "repo.git");
+    const init = await trusted(["init", "--quiet", "--bare", bare], work, work);
+    if (init.exit_code !== 0) return { error: `could not initialize bare repo for ${callId}`, call_id: callId, transient: true };
+    const originRef = `refs/remotes/origin/${branch}`;
+    const fetched = await trusted(["fetch", "--quiet", originUrl, `refs/heads/${branch}:${originRef}`], bare, work, { transports });
+    if (fetched.exit_code !== 0) {
+      return { error: `fetching ${branch} from origin failed for ${callId}`, call_id: callId, transient: true };
+    }
+
+    const out = async (args: string[]) => { const r = await trusted(args, bare, work); return r.exit_code === 0 ? r.stdout.trim() : null; };
+    const baseExists = (await trusted(["cat-file", "-e", `${base}^{commit}`], bare, work)).exit_code === 0;
+    const commitExists = (await trusted(["cat-file", "-e", `${commit}^{commit}`], bare, work)).exit_code === 0;
+    const on_branch = baseExists && commitExists
+      && (await trusted(["merge-base", "--is-ancestor", commit, originRef], bare, work)).exit_code === 0
+      && (await trusted(["merge-base", "--is-ancestor", base, commit], bare, work)).exit_code === 0
+      && base !== commit;
+
+    if (!on_branch) {
+      return {
+        shape: "gapObservation",
+        gap_id: gapId,
+        repo,
+        call_id: callId,
+        land_call_id: callId,
+        base,
+        commit,
+        on_branch: false,
+        range_is_walks: false,
+        before: "not_runnable",
+        after: "not_runnable",
+        check_files_untouched: false,
+        named,
+      };
+    }
+
+    const expectedCommitter = `${WALK_COMMITTER_NAME} <${WALK_COMMITTER_EMAIL}>`;
+    const committersOut = await out(["log", "--format=%cn <%ce>", `${base}..${commit}`]);
+    const committers = (committersOut ?? "").split("\n").map((s) => s.trim()).filter(Boolean);
+    const range_is_walks = commitHopMatch && committers.length > 0 && committers.every((c) => c === expectedCommitter);
+
+    const changedList = ((await out(["diff", "--no-renames", "--name-only", base, commit])) ?? "").split("\n").filter(Boolean);
+    const patch = await out(["diff", "--no-renames", "--no-ext-diff", "-U0", base, commit]);
+    const protectedSet = new Set(protectedFiles);
+    const touchedCheckFile = changedList.some((p) => isGapCheckFile(p, gap) || protectedSet.has(p));
+    const forgedPatch = patch === null || patch.split("\n").some((l) => l.startsWith("+") && !l.startsWith("+++") && FORGES.test(l));
+    const check_files_untouched = changedList.length > 0 && !touchedCheckFile && !forgedPatch;
+
+    const t: Trusted = { repo: bare, origin: base, head: commit, tree: "", out, step: async () => ({ error: "no step here" }) };
+    const [baseDir, commitDir] = await Promise.all([
+      writeOut(t, { repo } as Made, work, base, "recheck-base"),
+      writeOut(t, { repo } as Made, work, commit, "recheck-commit"),
+    ]);
+    if (typeof baseDir !== "string" || typeof commitDir !== "string") {
+      return {
+        shape: "gapObservation",
+        gap_id: gapId,
+        repo,
+        call_id: callId,
+        land_call_id: callId,
+        base,
+        commit,
+        on_branch,
+        range_is_walks,
+        before: "not_runnable",
+        after: "not_runnable",
+        check_files_untouched,
+        named,
+      };
+    }
+
+    let before: "failed" | "passed" | "not_reproduced" | "not_runnable" = "not_runnable";
+    let after: "failed" | "passed" | "not_runnable" = "not_runnable";
+
+    if (gap.operational === true) {
+      const testFiles = changedList.filter((p) => OP_TEST_FILE.test(p) && existsSync(join(commitDir, p)));
+      const sourceFiles = changedList.filter((p) => !TEST_SUPPORT.test(p) && !CHECK_CONFIG.test(p));
+      if (testFiles.length === 0 || sourceFiles.length === 0) {
+        return {
+          shape: "gapObservation",
+          gap_id: gapId,
+          repo,
+          call_id: callId,
+          land_call_id: callId,
+          base,
+          commit,
+          on_branch,
+          range_is_walks,
+          before: "not_runnable",
+          after: "not_runnable",
+          check_files_untouched,
+          named,
+        };
+      }
+      const beforeClean = new Map<string, Set<string>>();
+      for (const tf of testFiles) {
+        if (!existsSync(join(baseDir, tf))) continue;
+        const bc0 = await runCheck(baseDir, tf, "recheck-op-clean", STEP_MS, shellRunner);
+        if (bc0.not_runnable || bc0.killed || bc0.signalled || bc0.passed === null) {
+          return {
+            shape: "gapObservation",
+            gap_id: gapId,
+            repo,
+            call_id: callId,
+            land_call_id: callId,
+            base,
+            commit,
+            on_branch,
+            range_is_walks,
+            before: "not_runnable",
+            after: "not_runnable",
+            check_files_untouched,
+            named,
+          };
+        }
+        beforeClean.set(tf, bc0.passed);
+      }
+      const supportPaths = changedList.filter((x) => TEST_SUPPORT.test(x));
+      const savedSupport = new Map<string, Buffer | null>();
+      for (const p of supportPaths) {
+        const dst = join(baseDir, p);
+        savedSupport.set(p, existsSync(dst) ? readFileSync(dst) : null);
+        copyOrRemove(commitDir, baseDir, p);
+      }
+
+      let bAnyUnrunnable = false;
+      let bRedAssertion = false;
+      for (const tf of testFiles) {
+        const b = await runCheck(baseDir, tf, "recheck-op-base", STEP_MS, shellRunner);
+        if (b.not_runnable || b.killed || b.signalled || b.passed === null) { bAnyUnrunnable = true; break; }
+        if (b.exit_code !== 0 && b.failed.size > 0) {
+          const hasAssert = [...b.failed.entries()].some(([n, msg]) => !isLoadOrSyntaxFault(n, msg || failMessageOf(b.out, n)));
+          if (!hasAssert) { bAnyUnrunnable = true; break; }
+          bRedAssertion = true;
+        }
+      }
+      before = bAnyUnrunnable ? "not_runnable" : bRedAssertion ? "failed" : "not_reproduced";
+
+      let aUnrunnable = false;
+      let aAllPassed = true;
+      for (const tf of testFiles) {
+        const r = await runCheck(commitDir, tf, "recheck-op-commit", STEP_MS, shellRunner);
+        if (r.not_runnable || r.killed || r.signalled || r.passed === null) { aUnrunnable = true; break; }
+        const tfReg = [...(beforeClean.get(tf) ?? [])].some((n) => !r.passed!.has(n));
+        if (r.exit_code !== 0 || r.passed.size === 0 || tfReg) {
+          aAllPassed = false;
+        }
+      }
+      if (!aUnrunnable && aAllPassed && beforeClean.size > 0) {
+        for (const [p, buf] of savedSupport) {
+          const dst = join(baseDir, p);
+          if (buf !== null) {
+            const parent = dirname(dst);
+            mkdirSync(parent, { recursive: true, mode: 0o755 });
+            writeFileSync(dst, buf, { mode: 0o644 });
+            chmodSync(dst, 0o644);
+          } else {
+            rmSync(dst, { force: true });
+          }
+        }
+        for (const p of sourceFiles) copyOrRemove(commitDir, baseDir, p);
+        for (const [tf, cleanPassed] of beforeClean) {
+          const bc = await runCheck(baseDir, tf, "recheck-op-base-contracts", STEP_MS, shellRunner);
+          if (bc.not_runnable || bc.killed || bc.signalled || bc.passed === null) { aUnrunnable = true; break; }
+          const bcReg = [...cleanPassed].filter((n) => !bc.passed!.has(n));
+          if (bcReg.length > 0 || (cleanPassed.size > 0 && bc.exit_code !== 0)) {
+            aAllPassed = false;
+            break;
+          }
+        }
+      }
+      after = aUnrunnable ? "not_runnable" : aAllPassed ? "passed" : "failed";
+    } else if (gap.test_file !== undefined) {
+      const hasBase = existsSync(join(baseDir, gap.test_file));
+      const hasCommit = existsSync(join(commitDir, gap.test_file));
+      let basePassed: Set<string> | null = null;
+      if (hasBase) {
+        const b = await runCheck(baseDir, gap.test_file, "recheck-base", STEP_MS, shellRunner);
+        if (b.not_runnable || b.killed || b.signalled || b.passed === null) {
+          before = "not_runnable";
+        } else {
+          basePassed = b.passed;
+          const wasRed = gap.only_tests.length === 0 ? b.exit_code !== 0 : gap.only_tests.some((n) => !b.passed!.has(n));
+          before = wasRed ? "failed" : "not_reproduced";
+        }
+      }
+      if (hasCommit) {
+        const r = await runCheck(commitDir, gap.test_file, "recheck-commit", STEP_MS, shellRunner);
+        if (r.not_runnable || r.killed || r.signalled || r.passed === null) {
+          after = "not_runnable";
+        } else {
+          const namedOk = gap.only_tests.length === 0 ? r.exit_code === 0 : gap.only_tests.every((n) => r.passed!.has(n));
+          const noReg = basePassed === null || [...basePassed].every((n) => r.passed!.has(n));
+          after = namedOk && noReg ? "passed" : "failed";
+        }
+      }
+    } else {
+      const b = await runCheck(baseDir, null, "recheck-suite-base", STEP_MS, shellRunner);
+      const r = await runCheck(commitDir, null, "recheck-suite-commit", STEP_MS, shellRunner);
+      if (b.not_runnable || b.killed || b.signalled || b.passed === null) {
+        before = "not_runnable";
+      } else {
+        const wasRed = gap.only_tests.length === 0 ? b.exit_code !== 0 : gap.only_tests.some((n) => !greenIn(b, n));
+        before = wasRed ? "failed" : "not_reproduced";
+      }
+      if (r.not_runnable || r.killed || r.signalled || r.passed === null) {
+        after = "not_runnable";
+      } else {
+        const namedOk = gap.only_tests.length === 0 ? r.exit_code === 0 : gap.only_tests.every((n) => greenIn(r, n));
+        const noReg = b.passed === null || [...b.passed].every((n) => r.passed!.has(n));
+        after = namedOk && noReg ? "passed" : "failed";
+      }
+    }
+
+    return {
+      shape: "gapObservation",
+      gap_id: gapId,
+      repo,
+      call_id: callId,
+      land_call_id: callId,
+      base,
+      commit,
+      on_branch,
+      range_is_walks,
+      before,
+      after,
+      check_files_untouched,
+      named,
+    };
+  } finally {
+    try { rmSync(work, { recursive: true, force: true }); } catch { /* a temp dir */ }
   }
 }

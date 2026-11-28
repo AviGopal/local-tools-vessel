@@ -24,7 +24,7 @@ const sample = (field: string): unknown => {
   const values: Record<string, unknown> = {
     path: file, content: "x", old_string: "line1", new_string: "LINE1", start_line: 1, end_line: 2, text: "t",
     after_line: 0, pattern: "line", cwd: dir, command: "true", message: "m", repo: "no-such-repo",
-    name: "nothing", module: "./nothing", specifier: "{ nothing }",
+    name: "nothing", module: "./nothing", specifier: "{ nothing }", call_id: "call-sample-1",
   }
   if (!(field in values)) throw new Error(`no sample for required field ${field}: add one`)
   return values[field]
@@ -61,7 +61,7 @@ describe("declared shape inputs", () => {
   // (scripts/substrate/walk-owner-seed.ts: CHANGE_TOOLS needs a wanted change or an open gap; walk_trees_reclaim its
   // gap), read-only, or ungated with the reason written down. Declaring a tool that is in none (a file-writing tool
   // whose inputs were just declared, say) fails here until someone decides its gate (deployment's tripwire).
-  const GATED = ["git_worktree", "fs_edit", "fs_write", "code_replace_lines", "code_insert_after_line", "code_add_import", "git_commit", "git_land", "walk_trees_reclaim"];
+  const GATED = ["git_worktree", "fs_edit", "fs_write", "code_replace_lines", "code_insert_after_line", "code_add_import", "git_commit", "git_land", "gap_recheck", "walk_trees_reclaim"];
   const READ_ONLY = ["fs_read", "code_read_lines", "code_search", "code_find_function", "code_find_import", "git_status", "git_diff"];
   const UNGATED: Record<string, string> = {
     bounded_shell: "runs as an unprivileged user with a time limit (shell containment); not gated by a wanted change",
@@ -143,7 +143,7 @@ describe("declared shape inputs", () => {
   // Advertising an answer must not make it a way in: a resolve naming gitLand would otherwise reach the landing without
   // the walk's git_land requires check, and gitWorktree or walkTreesReclaim likewise their tools' checks.
   it("[MUST-FAIL] an answer that is only an answer has no resolver: naming it directly reaches no tool", () => {
-    for (const answer of ["gitWorktree", "gitLand", "walkTreesReclaim", "boundedShellResult"]) expect(resolvers.has(answer)).toBe(false)
+    for (const answer of ["gitWorktree", "gitLand", "gapObservation", "walkTreesReclaim", "boundedShellResult"]) expect(resolvers.has(answer)).toBe(false)
   })
 
   // Read from the source, not from a call: a call answers only where the handler can run (bounded_shell's default
@@ -192,8 +192,8 @@ describe("declared shape inputs", () => {
 })
 
 describe("how each call works in a walk clone behind its copy", () => {
-  it("[MUST-FAIL] the three that work in no one clone are not wrapped; every other call is", () => {
+  it("[MUST-FAIL] the four that work in no one clone are not wrapped; every other call is", () => {
     const tools = Object.keys(SHAPE_INPUTS)
-    expect(tools.filter((t) => !wrapsClone(t)).sort()).toEqual(["git_worktree", "walk_failure_detect", "walk_trees_reclaim"])
+    expect(tools.filter((t) => !wrapsClone(t)).sort()).toEqual(["gap_recheck", "git_worktree", "walk_failure_detect", "walk_trees_reclaim"])
   })
 })

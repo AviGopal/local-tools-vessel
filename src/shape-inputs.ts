@@ -67,6 +67,9 @@ export const SHAPE_INPUTS: Record<string, Schema> = {
   git_land: object(["cwd"], {
     cwd: { type: "string", minLength: 1, description: "The clone git_worktree made, with its change committed." },
   }),
+  gap_recheck: object(["call_id"], {
+    call_id: { type: "string", minLength: 1, description: "call_id of the ended git_land call whose landed range to counterfactually re-verify." },
+  }),
   git_worktree: object(["repo"], {
     repo: { type: "string", minLength: 1, description: "\"super\" for the super-repo, or a vessel's name, e.g. walk-vessel." },
   }),
@@ -118,6 +121,7 @@ export const SHAPE_DESCRIPTIONS: Record<string, string> = {
     "a dry run).",
   walk_trees_reclaim: "Removes the clones git_worktree made that nothing will use again (landed, or unchanged with no open " +
     "request), keeps the rest, and reports changed clones of closed requests; answers what it removed and reported.",
+  gap_recheck: "Counterfactually re-verifies a landed git_land change by running the root detector gap's check on scrubbed base and commit trees in isolated namespaces; answers gapObservation.",
 }
 
 // Which calls work in no one walk clone (index.ts wrapped): nothing is said of a clone for them. git_worktree makes
@@ -129,6 +133,7 @@ export const SHAPE_IN_CLONE: Record<string, "unwrapped"> = {
   walk_trees_reclaim: "unwrapped",
   walk_failure_detect: "unwrapped",
   gap_check: "unwrapped",
+  gap_recheck: "unwrapped",
 }
 export const wrapsClone = (name: string): boolean => SHAPE_IN_CLONE[name] !== "unwrapped"
 
@@ -144,6 +149,7 @@ export const SHAPE_ANSWERS: Record<string, string> = {
   git_commit: "gitCommitResult",
   git_worktree: "gitWorktree",
   git_land: "gitLand",
+  gap_recheck: "gapObservation",
   walk_trees_reclaim: "walkTreesReclaim",
   walk_failure_detect: "walkFailureReport",
   code_search: "codeSearchResult",
@@ -176,4 +182,5 @@ export const SHAPE_CONSUMES: Record<string, ShapeConsume[]> = {
   // names no clone. Declared, a step whose frontier is a verdict names the landing as the call that takes it, so the
   // verdict's producer is graded by whether a landing followed.
   git_land: [{ shape: "gitDiff", binds: { cwd: "cwd" } }, { shape: "land_verdict", binds: {} }],
+  gap_recheck: [{ shape: "gitLand", binds: { call_id: "call_id" } }],
 }

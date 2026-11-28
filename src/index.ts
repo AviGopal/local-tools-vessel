@@ -29,7 +29,7 @@ import { commitInClone } from "./git-commit.js";
 import { makeWorktree } from "./git-worktree.js";
 import { reclaimWalkTrees } from "./walk-trees-reclaim.js";
 import { detect } from "./walk-failure-detect.js";
-import { diffMade, gapCheckAt, gapOf, isGapCheckFile, landClone } from "./git-land.js";
+import { diffMade, gapCheckAt, gapOf, isGapCheckFile, landClone, recheckGap } from "./git-land.js";
 import { madeClone, readRows } from "./walk-rows.js";
 import { behind, cloneOf, editedClone } from "./clone-freshness.js";
 import { cmdRef, openShProbe } from "./sh-instrument.js";
@@ -687,7 +687,19 @@ const gitLand: ResolverHandler = async (ctx) => {
   const cwd = str(ctx.body, "impulse", "pointer", "cwd") ?? str(ctx.body, "cwd");
   if (!cwd) return { error: "cwd is required" };
   runDir(cwd); // a directory that does not exist: 422 by name
-  return landClone(resolvePath(DEFAULT_CWD, cwd), { find: (c) => madeClone(c) }).catch(refusedOrError);
+  const callId = str(ctx.body, "impulse", "pointer", "call_id") ?? str(ctx.body, "call_id");
+  const out = await landClone(resolvePath(DEFAULT_CWD, cwd), { find: (c) => madeClone(c) }).catch(refusedOrError);
+  if (callId && out && typeof out === "object" && "shape" in out && out.shape === "gitLand") {
+    return { ...out, call_id: callId };
+  }
+  return out;
+};
+
+const gapRecheck: ResolverHandler = async (ctx) => {
+  const callId = str(ctx.body, "impulse", "pointer", "call_id") ?? str(ctx.body, "call_id");
+  if (!callId) return { error: "call_id is required" };
+  const selRef = str(ctx.body, "impulse", "pointer", "selection_ref") ?? str(ctx.body, "selection_ref");
+  return recheckGap(callId, selRef).catch(refusedOrError);
 };
 
 // A gap's test file run at one commit of origin's branch by git_diff's own runner (git-land.ts gapCheckAt): what the
@@ -1033,7 +1045,7 @@ export const resolvers = new Map<string, ResolverHandler>([
   ["shell", shell], ["bash", shell],
   ["fs_read", fsRead], ["fs_write", fsWrite], ["fs_edit", fsEdit],
   ["bounded_shell", boundedShellResolver],
-  ["git_status", gitStatus], ["git_diff", gitDiff], ["git_commit", gitCommit], ["git_worktree", gitWorktree], ["git_land", gitLand], ["gap_check", gapCheck],
+  ["git_status", gitStatus], ["git_diff", gitDiff], ["git_commit", gitCommit], ["git_worktree", gitWorktree], ["git_land", gitLand], ["gap_check", gapCheck], ["gap_recheck", gapRecheck],
   ["walk_trees_reclaim", walkTreesReclaim],
   ["walk_failure_detect", walkFailureDetect],
   ["code_search", codeSearch],
@@ -1105,7 +1117,7 @@ if (import.meta.main) {
     // only when a vessel serving the tool also serves that shape, so an unadvertised answer (a clone's gitWorktree) was
     // never a row any request was shown. These four have no resolver: a resolve naming one directly is refused (no
     // resolver), so a clone, a landing or a reclaim is still reached only through its own tool shape and its requires.
-    "gitWorktree", "gitLand", "walkTreesReclaim", "walkFailureReport", "boundedShellResult",
+    "gitWorktree", "gitLand", "gapObservation", "walkTreesReclaim", "walkFailureReport", "boundedShellResult",
     "codeSearchResult", "codeFindFunctionResult", "codeFindImportResult",
     "codeInsertResult", "codeReplaceResult", "codeReadResult", "codeAddImportResult", "codeTypecheckResult", "webSearchResult",
     "scriptRunResult",
@@ -1117,7 +1129,7 @@ if (import.meta.main) {
     // reach. Advertising them costs nothing; they already resolve.
     "shell", "bash", "bounded_shell",
     "fs_read", "fs_write", "fs_edit",
-    "git_status", "git_diff", "git_commit", "git_worktree", "git_land", "walk_trees_reclaim", "walk_failure_detect", "gap_check",
+    "git_status", "git_diff", "git_commit", "git_worktree", "git_land", "gap_recheck", "walk_trees_reclaim", "walk_failure_detect", "gap_check",
     "code_search", "code_find_function", "code_find_import",
     "code_insert_after_line", "code_replace_lines", "code_read_lines",
     "code_add_import", "code_verify_typecheck", "web_search",

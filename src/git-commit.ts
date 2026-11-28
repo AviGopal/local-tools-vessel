@@ -27,6 +27,10 @@ import { type Made, madeClone } from "./walk-rows.js";
 import { containmentZones, parseScope, SCOPE_REL, scopeEntryFor } from "./write-containment.js";
 import { runBounded } from "./bounded-run.js";
 
+/** Deterministic committer identity stamped by every git_commit so gap_recheck can verify provenance. */
+export const WALK_COMMITTER_NAME = "substrate-walk";
+export const WALK_COMMITTER_EMAIL = "walk@substrate.local";
+
 type Run = { stdout: string; stderr: string; exit_code: number };
 
 // Hooks may run a repo's whole test gate; the shell resolver's own ceiling bounds it.
@@ -206,7 +210,10 @@ export type CommitResult =
 const TAIL = 2000;
 const SCAN_MS = 60_000;
 const SHORTEST = 8;
-const isPlace = (v: string): boolean => /^\/[A-Za-z0-9._/-]+$/.test(v) || /^[a-z][a-z0-9+.-]*:\/\/[A-Za-z0-9.-]+(:\d+)?\/?$/.test(v);
+const isPlace = (v: string): boolean =>
+  /^\/[A-Za-z0-9._/-]+$/.test(v) ||
+  /^[a-z][a-z0-9+.-]*:\/\/[A-Za-z0-9.-]+(:\d+)?\/?$/.test(v) ||
+  /^[A-Za-z0-9.-]+:\d+$/.test(v);
 const hidden = (): string[] => {
   const given = new Set(Object.keys(agentShellEnv(process.env)));
   return Object.entries(process.env)
@@ -304,7 +311,12 @@ export async function commitInClone(
     if (out_of_reach.length > 0) return { error: `the change touches paths outside the walk's reach (${out_of_reach.join(", ")}): not committed; no verdict lands them`, out_of_reach };
 
     // git's own words in the C locale, so a refusal it gives its reason for is read as git's on any node (qa)
-    const c = await git(["-c", `core.hooksPath=${hooks}`, "commit", "-F", "-"], cwd, { stdin: message, extraEnv: { ...extraEnv, LC_ALL: "C" }, timeoutMs: COMMIT_TIMEOUT_MS });
+    const c = await git([
+      "-c", `core.hooksPath=${hooks}`,
+      "-c", `user.name=${WALK_COMMITTER_NAME}`,
+      "-c", `user.email=${WALK_COMMITTER_EMAIL}`,
+      "commit", "-F", "-",
+    ], cwd, { stdin: message, extraEnv: { ...extraEnv, LC_ALL: "C" }, timeoutMs: COMMIT_TIMEOUT_MS });
     if (c.exit_code !== 0) {
       const said = await refusedSaying(c, superDir, made, scanner);
       // git's own reason, when it gives one, is git's: the hook is named only when git did not say why

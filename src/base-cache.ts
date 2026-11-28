@@ -3,7 +3,7 @@ import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 /** A whole-suite run as git_diff reads it: the tests its report says passed (null: no report) and failed. */
-export type BaseRun = { passed: Set<string> | null; failed: Map<string, string>; exit_code: number; signalled: boolean; killed: boolean; out: string };
+export type BaseRun = { passed: Set<string> | null; failed: Map<string, string>; exit_code: number; signalled: boolean; killed: boolean; out: string; not_runnable?: boolean };
 
 /**
  * What the installed packages a suite runs against are, as a key: each entry of node_modules, and each package under a
