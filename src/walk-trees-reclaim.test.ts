@@ -293,4 +293,16 @@ describe("walk_trees_reclaim", () => {
     expect(r.removed).toEqual([]);
     expect([join(TREES, "super-g0-link"), join(TREES, "super-g1-plain"), join(TREES, "super-g2-gitfile"), outside].map(existsSync)).toEqual([true, true, true, true]);
   });
+
+  it("[MUST-FAIL] pruneClosed: true removes changed unlanded clones of closed requests while keeping open request clones", async () => {
+    const [closedDirty, openDirty] = ["super-p32-closed", "super-p32-open"].map(clone);
+    writeFileSync(join(closedDirty, "a.txt"), "dirty-closed\n");
+    writeFileSync(join(openDirty, "a.txt"), "dirty-open\n");
+    world([...made(closedDirty, "R1"), ...made(openDirty, "R2")], ["R2"]);
+    const r = await reclaimWalkTrees(env, undefined, 5_000, true);
+    if ("error" in r) throw new Error(r.error);
+    expect(r.removed).toEqual([closedDirty]);
+    expect(existsSync(closedDirty)).toBe(false);
+    expect(existsSync(openDirty)).toBe(true);
+  });
 });

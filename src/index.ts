@@ -291,12 +291,12 @@ const gitCommit: ResolverHandler = async (ctx) => {
   return commitInClone(resolvePath(DEFAULT_CWD, cwd ?? "."), message, id ? { SUBSTRATE_EXECUTION_ID: id } : undefined, (c) => madeClone(c)).catch(refusedOrError);
 };
 
-const walkTreesReclaim: ResolverHandler = async () => reclaimWalkTrees().catch(refusedOrError);
-const walkFailureDetect: ResolverHandler = async () => detect().catch(refusedOrError);
 const pointerOf = (ctx: { body?: unknown }): Record<string, unknown> => {
   const b = (ctx.body ?? {}) as Record<string, unknown>, p = (b.impulse as { pointer?: Record<string, unknown> } | undefined)?.pointer;
   return { ...b, ...(typeof p === "object" && p !== null ? p : {}) };
 };
+const walkTreesReclaim: ResolverHandler = async (ctx) => reclaimWalkTrees(process.env, undefined, 5_000, pointerOf(ctx).prune_closed === true).catch(refusedOrError);
+const walkFailureDetect: ResolverHandler = async () => detect().catch(refusedOrError);
 const traceCompileResolver: ResolverHandler = async (ctx) => traceCompile(pointerOf(ctx)).catch(refusedOrError);
 const posteriorDriftResolver: ResolverHandler = async (ctx) => posteriorDriftCheck(pointerOf(ctx)).catch(refusedOrError);
 
@@ -328,7 +328,6 @@ const gitWorktree: ResolverHandler = async (ctx) => {
   return repo ? makeWorktree(repo, process.env).catch(refusedOrError) : { error: "repo is required" };
 };
 
-// ── code-tool primitives ─────────────────────────────────────────────────────
 function lineNumber(text: string, idx: number): number {
   let n = 1;
   for (let i = 0; i < idx; i++) if (text.charCodeAt(i) === 10) n++;
@@ -521,8 +520,6 @@ export const resolvers = new Map<string, ResolverHandler>([
   ["code_verify_typecheck", codeVerifyTypecheck],
   ["web_search", webSearch],
   ["webSearchResult", webSearch],
-  // Advertised OUTPUT shapes double as pointer-type aliases so discovery-routed
-  // resolves (pointer.type = advertised shape) reach the same handlers.
   ["shellResult", shell], ["fileContent", fsRead], ["fileWriteResult", fsWrite],
   ["fileEditResult", fsEdit], ["gitStatus", gitStatus], ["gitDiff", gitDiff],
   ["gitCommitResult", gitCommit], ["codeSearchResult", codeSearch],
@@ -533,22 +530,13 @@ export const resolvers = new Map<string, ResolverHandler>([
   ["scriptRunResult", scriptRun],
 ]);
 
-// Every answer about a path in a walk clone says when that clone can no longer land (clone-freshness.ts), so the walk
-// learns it the moment it touches the clone, not only at the diff before landing. Not for the calls declared to work in
-// no one clone (SHAPE_IN_CLONE).
 export const wrapped = (handler: ResolverHandler): ResolverHandler =>
   async (ctx) => {
     const body = ctx.body as Record<string, unknown> | undefined;
     const clone = cloneOf((body?.impulse as { pointer?: unknown } | undefined)?.pointer ?? body, process.env);
     const why = clone === null ? null : await behind(clone, process.env).catch(() => null);
-    // A clone git could not read is not worked in: what the call did there could not be said, nor judged.
-    // First: the walk keeps the start of a long answer (a cut hop) and of a refusal (its failure row), so a note at the
-    // end would be lost on exactly the long reads and refusals a stale clone draws.
     if (why !== null && typeof why === "object") return { ...why, error: `${why.clone_unread.cwd} could not be read` };
-    // A clone is never moved onto a newer base (git-worktree.ts): the call runs in it as it is, and a clone behind its
-    // copy is said with the answer.
     const done = await handler(ctx);
-    // An edit that changed a file in a walk clone says which clone (cwd), whatever the call's pointer named.
     const edited = editedClone(done, process.env);
     const out = edited === null ? done : { ...(done as Record<string, unknown>), cwd: edited };
     if (why === null || typeof out !== "object" || out === null) return out;

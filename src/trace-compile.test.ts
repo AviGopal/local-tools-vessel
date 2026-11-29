@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { compileEpisodeTraces, traceCompile } from "./trace-compile"
+import { compileEpisodeTraces, traceCompile, type TraceRow } from "./trace-compile"
 import { detectPosteriorDrift, posteriorDriftCheck } from "./posterior-drift"
 
 describe("A3 trace_compile deterministic sub-chain compiler", () => {
@@ -204,5 +204,131 @@ describe("A3 trace_compile deterministic sub-chain compiler", () => {
       expect("read_as_fact" in (sndClose ?? {})).toBe(false)
       expect("read_as_fact" in ((sndClose?.meta as Record<string, unknown>) ?? {})).toBe(false)
     } finally { rmSync(dir, { recursive: true, force: true }) }
+  })
+
+  test("[MUST-FAIL] operational maintenance gaps open/close with verified detector gapObservation, respect 80-row soundness grace, detect A3 graduation, and compile non-code templates", async () => {
+    const wtDir = mkdtempSync(join(tmpdir(), "p32-wt-"))
+    try {
+      for (let i = 0; i < 27; i++) mkdirSync(join(wtDir, `records-vessel-abcd1234-${i.toString(16).padStart(8, "0")}`))
+      const w1: Array<Record<string, unknown>> = []
+      const r1 = await posteriorDriftCheck({
+        rows: [
+          { shape: "gap", id: "g-ps", seq: 1, role: "detector", gap_id: "pull-sync-walk-trees-unreclaimed", status: "open" },
+          { shape: "activity_template", id: "tpl-grad-1234567890", seq: 2, role: "walk", own_stats: { n: 10, alpha: 10, beta: 1 } },
+        ],
+      }, { walkTreesDir: wtDir, write: async (r) => { w1.push(r); return true } })
+      expect(r1.operational_count).toBe(1)
+      expect(r1.graduation_count).toBe(1)
+      expect(w1.some((x) => x.gap_id === "maintenance:walk-trees:records-vessel" && x.status === "open" && x.repo === undefined)).toBe(true)
+      expect(w1.some((x) => x.gap_id === "graduation:tpl-grad-1234567" && x.category === "resolver_graduation")).toBe(true)
+
+      // Clear walk-trees below 25 after a walk_trees_reclaim hop -> detector emits operational_verified gapObservation + closes both maintenance & pull-sync gaps
+      rmSync(wtDir, { recursive: true, force: true }); mkdirSync(wtDir)
+      const w2: Array<Record<string, unknown>> = []
+      const r2 = await posteriorDriftCheck({
+        rows: [
+          { shape: "gap", id: "g-ps", seq: 1, role: "detector", gap_id: "pull-sync-walk-trees-unreclaimed", status: "open" },
+          { shape: "gap", id: "g-wt", seq: 10, role: "detector", gap_id: "maintenance:walk-trees:records-vessel", status: "open", category: "operational_maintenance" },
+          { shape: "selection", id: "s-wt", seq: 11, role: "walk", root: "g-wt", a: "run/ephemeral" },
+          { shape: "hop", id: "h-wt", seq: 12, role: "walk", phase: "ended", selection_ref: "s-wt", output: { shape: "walkTreesReclaim", removed: ["x"] } },
+        ],
+      }, { walkTreesDir: wtDir, write: async (r) => { w2.push(r); return true } })
+      expect(w2.some((x) => x.shape === "gapObservation" && x.operational_verified === true && x.verified_selection_ref === "s-wt" && x.before === "failed" && x.after === "passed")).toBe(true)
+      expect(w2.some((x) => x.gap_id === "maintenance:walk-trees:records-vessel" && x.status === "closed")).toBe(true)
+      expect(w2.some((x) => x.gap_id === "pull-sync-walk-trees-unreclaimed" && x.status === "closed")).toBe(true)
+      expect(r2.closed).toBe(2)
+
+      // 80-row grace window after gitLand delays soundness_check_clean_on_head so gap_recheck closes first
+      const vDir = mkdtempSync(join(tmpdir(), "p32-grace-"))
+      try {
+        mkdirSync(join(vDir, "demo-vessel", "src"), { recursive: true })
+        writeFileSync(join(vDir, "demo-vessel", "src", "ok.ts"), "export const x = 1\n")
+        const wGrace: Array<Record<string, unknown>> = []
+        await posteriorDriftCheck({
+          rows: [
+            { shape: "repository", id: "repo-1", seq: 1, role: "owner", repo: "demo-vessel", branch: "dev", retired: false },
+            { shape: "gap", id: "g-s", seq: 2, role: "detector", gap_id: "soundness:demo-vessel:ok.ts", category: "code_soundness", repo: "demo-vessel", status: "open" },
+            { shape: "hop", id: "h-land", seq: 50, role: "walk", phase: "ended", output: { shape: "gitLand" } },
+          ],
+        }, { vesselsGitDir: vDir, write: async (r) => { wGrace.push(r); return true } })
+        expect(wGrace.some((x) => x.closed_reason === "soundness_check_clean_on_head")).toBe(false)
+      } finally { rmSync(vDir, { recursive: true, force: true }) }
+
+      // Non-code operational habit compilation: 2 operational_verified episodes running [walk_trees_reclaim, posterior_drift_check] compile cleanly with 0 code edits
+      let s = 0
+      const r = (shape: string, role: string, extra: Record<string, unknown> = {}): TraceRow => ({ shape, role, id: `op-${++s}`, seq: s, ...extra })
+      const ep = (gid: string) => {
+        const g = r("gap", "detector", { gap_id: gid, status: "open", category: "operational_maintenance" })
+        const s1 = r("selection", "walk", { root: g.id, a: "run/ephemeral" })
+        const h1s = r("hop", "walk", { phase: "started", kind: "run", call_id: `r1-${gid}`, pointer_type: "walk_trees_reclaim", selection_ref: s1.id, args: { prune_closed: true } })
+        const h1e = r("hop", "walk", { phase: "ended", kind: "run", call_id: `r1-${gid}`, selection_ref: s1.id, output: { shape: "walkTreesReclaim", removed: ["a"] } })
+        const h2s = r("hop", "walk", { phase: "started", kind: "run", call_id: `r2-${gid}`, pointer_type: "posterior_drift_check", selection_ref: s1.id, args: {} })
+        const h2e = r("hop", "walk", { phase: "ended", kind: "run", call_id: `r2-${gid}`, selection_ref: s1.id, output: { shape: "posteriorDriftReport", ok: true } })
+        const obs = r("gapObservation", "detector", { gap_id: gid, operational_verified: true, verified_selection_ref: s1.id, before: "failed", after: "passed" })
+        return [g, s1, h1s, h1e, h2s, h2e, obs]
+      }
+      const minted: Array<Record<string, unknown>> = []
+      const tcRes = await traceCompile({
+        selection_ref: "sel-tc",
+        rows: [r("stability", "records", { keeps_up: true }), r("credits", "owner", { target: "activity_template", offer_at: 2 }), ...ep("maintenance:walk-trees:records-vessel"), ...ep("maintenance:walk-trees:local-tools-vessel")],
+      }, { write: async (rowObj) => { minted.push(rowObj); return true } })
+      expect(tcRes.written).toBe(1)
+      expect(minted[0]?.sig).toEqual({ in: [], out: ["walkTreesReclaim", "posteriorDriftReport"] })
+      expect(minted[0]?.calls).toEqual([{ shape: "walk_trees_reclaim", pointer: { prune_closed: true } }, { shape: "posterior_drift_check", pointer: {} }])
+
+      // Finding 1c & 2: from:"kind" never graduates, while retired rhythm unblocks graduation
+      const wGrad: Array<Record<string, unknown>> = []
+      const rGrad = await posteriorDriftCheck({
+        rows: [
+          { shape: "activity_template", id: "tpl-kind-only-1234", seq: 1, role: "walk", own_stats: { alpha: 10, beta: 1, from: "kind" } },
+          { shape: "activity_template", id: "tpl-retired-rhy-12", seq: 2, role: "walk", own_stats: { alpha: 10, beta: 1, from: "cell" } },
+          { shape: "rhythm", id: "rhy-1", seq: 3, role: "owner", template: "tpl-retired-rhy-12", every_rows: 60 },
+          { shape: "rhythm", id: "rhy-2", seq: 4, role: "owner", template: "tpl-retired-rhy-12", retired: true },
+        ],
+      }, { write: async (rowObj) => { wGrad.push(rowObj); return true } })
+      expect(rGrad.graduation_count).toBe(1)
+      expect(wGrad.map((x) => x.gap_id)).toEqual(["graduation:tpl-retired-rhy-"])
+
+      // Finding 3: operational_verified is rejected on repo-backed code gaps and from role:"walk"
+      const badEp = (gid: string, role: string, repo?: string) => {
+        const g = r("gap", "detector", { gap_id: gid, status: "open", ...(repo ? { repo } : {}) })
+        const s1 = r("selection", "walk", { root: g.id, a: "run/ephemeral" })
+        const h1s = r("hop", "walk", { phase: "started", kind: "run", call_id: `b1-${gid}`, pointer_type: "walk_trees_reclaim", selection_ref: s1.id, args: {} })
+        const h1e = r("hop", "walk", { phase: "ended", kind: "run", call_id: `b1-${gid}`, selection_ref: s1.id, output: { shape: "walkTreesReclaim" } })
+        const h2s = r("hop", "walk", { phase: "started", kind: "run", call_id: `b2-${gid}`, pointer_type: "posterior_drift_check", selection_ref: s1.id, args: {} })
+        const h2e = r("hop", "walk", { phase: "ended", kind: "run", call_id: `b2-${gid}`, selection_ref: s1.id, output: { shape: "posteriorDriftReport" } })
+        const obs = r("gapObservation", role, { gap_id: gid, operational_verified: true, before: "failed", after: "passed" })
+        return [g, s1, h1s, h1e, h2s, h2e, obs]
+      }
+      const badTc = await traceCompile({
+        selection_ref: "sel-tc-bad",
+        rows: [r("stability", "records", { keeps_up: true }), r("credits", "owner", { target: "activity_template", offer_at: 1 }), ...badEp("code-repo-1", "detector", "records-vessel"), ...badEp("walk-spoof-1", "walk")],
+      }, { write: async () => true })
+      expect(badTc.written).toBe(0)
+
+      // Finding 1a & 1b: live discovery { content: { at_seq, posts } } unwrap and as_of_seq: head on posterior query
+      const realFetch = globalThis.fetch, prevD = process.env.DISCOVERY_ENDPOINT, prevK = process.env.METABOB_API_KEY
+      const seenPtrs: Array<Record<string, unknown>> = []
+      process.env.DISCOVERY_ENDPOINT = "http://discovery.test"; process.env.METABOB_API_KEY = "k-test"
+      globalThis.fetch = (async (_u: unknown, init?: RequestInit) => {
+        const ptr = (JSON.parse(String(init?.body ?? "{}")) as { pointer?: Record<string, unknown> }).pointer ?? {}
+        seenPtrs.push(ptr)
+        if (ptr.head === true) return Response.json({ content: { at_seq: 500 } })
+        if (ptr.type === "posterior") return Response.json({ content: { at_seq: 500, posts: [{ alpha: 10, beta: 1, from: "cell" }] } })
+        if (ptr.shape === "activity_template") return Response.json({ content: [{ shape: "activity_template", id: "tpl-live-grad-1234", seq: 10, role: "walk" }] })
+        return Response.json({ content: [] })
+      }) as typeof fetch
+      try {
+        const wLive: Array<Record<string, unknown>> = []
+        const rLive = await posteriorDriftCheck({}, { vesselsGitDir: wtDir, walkTreesDir: wtDir, write: async (rowObj) => { wLive.push(rowObj); return true } })
+        expect(rLive.graduation_count).toBe(1)
+        expect(seenPtrs.find((p) => p.type === "posterior")?.as_of_seq).toBe(500)
+        expect(seenPtrs.find((p) => p.shape === "selection")?.after_seq).toBe(100)
+      } finally {
+        globalThis.fetch = realFetch
+        if (prevD === undefined) delete process.env.DISCOVERY_ENDPOINT; else process.env.DISCOVERY_ENDPOINT = prevD
+        if (prevK === undefined) delete process.env.METABOB_API_KEY; else process.env.METABOB_API_KEY = prevK
+      }
+    } finally { rmSync(wtDir, { recursive: true, force: true }) }
   })
 })

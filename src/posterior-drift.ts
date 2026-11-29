@@ -69,35 +69,82 @@ const passObsSeqByGap = (rows: Row[]): Map<string, number> => {
   return out
 }
 
-export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps: { write?: typeof writeRecord; vesselsGitDir?: string } = {}): Promise<Record<string, unknown>> => {
+const scanWalkTrees = (dir: string): { byPrefix: Map<string, number>; total: number } => {
+  const byPrefix = new Map<string, number>(); let total = 0
+  if (!existsSync(dir)) return { byPrefix, total }
+  for (const ent of readdirSync(dir, { withFileTypes: true })) {
+    if (!ent.isDirectory() || ent.name.startsWith(".")) continue
+    total++; const pfx = ent.name.replace(/-[a-z0-9]{8}-[0-9a-f]{8}$/, ""); byPrefix.set(pfx, (byPrefix.get(pfx) ?? 0) + 1)
+  }
+  return { byPrefix, total }
+}
+
+const unwrap = (b: unknown): Record<string, unknown> => { const c = (b as { content?: unknown } | null)?.content; return (typeof c === "object" && c !== null ? c : b ?? {}) as Record<string, unknown> }
+
+export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps: { write?: typeof writeRecord; vesselsGitDir?: string; walkTreesDir?: string } = {}): Promise<Record<string, unknown>> => {
   const writeFn = deps.write ?? writeRecord
-  let rows: Row[] | undefined = Array.isArray(pointer.rows) ? (pointer.rows as Row[]) : undefined, gapRows: Row[], repoRows: Row[], obsRows: Row[], head = 0
+  let rows: Row[] | undefined = Array.isArray(pointer.rows) ? (pointer.rows as Row[]) : undefined, gapRows: Row[], repoRows: Row[], obsRows: Row[], tplRows: Row[] = [], rhythmRows: Row[] = [], head = 0
   if (rows === undefined) {
     const headRes = await resolveRecords({ head: true }); if ("error" in headRes) return { shape: "posteriorDriftReport", error: headRes.error }
-    head = Number((headRes.body as { at_seq?: unknown })?.at_seq ?? 0)
+    head = Number(unwrap(headRes.body).at_seq ?? 0)
     const from400 = Math.max(0, head - 400), from4k = Math.max(0, head - 4000)
-    const bs = await Promise.all([readRows({ shape: "selection", after_seq: from400 }), readRows({ shape: "failure", after_seq: from400 }), readRows({ shape: GAP_SHAPE, stored: true }), readRows({ shape: "repository" }), readRows({ shape: "gapObservation", after_seq: from4k }), readRows({ shape: "hop", where: { phase: "ended" }, after_seq: from4k })])
+    const bs = await Promise.all([readRows({ shape: "selection", after_seq: from400 }), readRows({ shape: "failure", after_seq: from400 }), readRows({ shape: GAP_SHAPE, stored: true }), readRows({ shape: "repository" }), readRows({ shape: "gapObservation", after_seq: from4k }), readRows({ shape: "hop", where: { phase: "ended" }, after_seq: from4k }), readRows({ shape: "activity_template" }), readRows({ shape: "rhythm" })])
     for (const b of bs) if (!Array.isArray(b)) return { shape: "posteriorDriftReport", error: b.error }
-    rows = [...(bs[0] as Row[]), ...(bs[1] as Row[])]; gapRows = bs[2] as Row[]; repoRows = bs[3] as Row[]; obsRows = [...(bs[4] as Row[]), ...(bs[5] as Row[])]
-  } else { gapRows = rows; repoRows = rows; obsRows = rows; head = rows.reduce((m, r) => Math.max(m, r.seq), 0) }
+    rows = [...(bs[0] as Row[]), ...(bs[1] as Row[])]; gapRows = bs[2] as Row[]; repoRows = bs[3] as Row[]; obsRows = [...(bs[4] as Row[]), ...(bs[5] as Row[])]; tplRows = bs[6] as Row[]; rhythmRows = bs[7] as Row[]
+  } else { gapRows = rows; repoRows = rows; obsRows = rows; tplRows = rows.filter((r) => r.shape === "activity_template"); rhythmRows = rows.filter((r) => r.shape === "rhythm"); head = rows.reduce((m, r) => Math.max(m, r.seq), 0) }
   const latestGap = new Map<string, Row>(), latestRepo = new Map<string, Row>()
   for (const g of gapRows.filter((r) => r.shape === GAP_SHAPE && typeof r.gap_id === "string" && r.gap_id !== "").sort((a, b) => a.seq - b.seq)) latestGap.set(String(g.gap_id), g)
   for (const r of repoRows.filter((x) => x.shape === "repository" && typeof x.repo === "string").sort((a, b) => a.seq - b.seq)) latestRepo.set(String(r.repo), r)
   const { findings, gaps } = detectPosteriorDrift(rows), activeDrift = new Set(gaps.map((g) => String(g.gap_id))), passObs = passObsSeqByGap(obsRows), hasSels = rows.some((r) => r.shape === "selection")
   const activeRepos = [...latestRepo.values()].filter((r) => r.retired !== true && String(r.repo) !== "" && String(r.repo) !== "super" && typeof r.branch === "string" && r.branch !== "").map((r) => String(r.repo))
-  const soundness = (deps.vesselsGitDir !== undefined || Array.isArray(pointer.rows) === false) ? auditFleetSoundness(deps.vesselsGitDir ?? "/workspace/git/vessels", activeRepos) : { findings: [], scanned: new Set<string>() }
+  const soundness = (deps.vesselsGitDir !== undefined || !Array.isArray(pointer.rows)) ? auditFleetSoundness(deps.vesselsGitDir ?? "/workspace/git/vessels", activeRepos) : { findings: [], scanned: new Set<string>() }
   const openSoundIds = new Set(soundness.findings.map((f) => String(f.gap_id)))
+  const wtScan = (deps.walkTreesDir !== undefined || !Array.isArray(pointer.rows)) ? scanWalkTrees(deps.walkTreesDir ?? "/workspace/git/walk-trees") : undefined
+  const opFindings: Array<Record<string, unknown>> = []
+  if (wtScan) for (const [pfx, cnt] of [...wtScan.byPrefix.entries()].sort(([a], [b]) => a.localeCompare(b))) if (cnt > 25) opFindings.push({ shape: GAP_SHAPE, gap_id: `maintenance:walk-trees:${pfx}`, status: "open", walkable: true, category: "operational_maintenance", severity: "medium", goal_vector: { walkTreesReclaim: 1, posteriorDriftReport: 0.8 }, summary: `/workspace/git/walk-trees holds ${cnt} scratch clones for ${pfx} (> 25 threshold). Reclaim closed scratch clones with walk_trees_reclaim ({ prune_closed: true }) and verify clearance with posterior_drift_check (e.g. a 2-step request.calls [walk_trees_reclaim, posterior_drift_check]).` })
+  const latestRhythm = new Map<string, Row>()
+  for (const r of rhythmRows.filter((x) => x.role === "owner" && typeof x.template === "string").sort((a, b) => a.seq - b.seq)) latestRhythm.set(String(r.template), r)
+  const scheduledTpls = new Set([...latestRhythm.entries()].filter(([, r]) => r.retired !== true).map(([k]) => k))
+  const gradFindings: Array<Record<string, unknown>> = []
+  const earnedTpls = tplRows.filter((t) => (t.role === "walk" || t.role === "described") && t.retired !== true && !scheduledTpls.has(t.id))
+  if (earnedTpls.length > 0) {
+    let posts: Array<{ alpha?: number; beta?: number; from?: string }> | undefined
+    if (!Array.isArray(pointer.rows)) {
+      const pRes = await resolveRecords({ type: "posterior", as_of_seq: head, cells: earnedTpls.map((t) => `run/${t.id}`) })
+      const pBody = "error" in pRes ? undefined : unwrap(pRes.body)
+      if (Array.isArray(pBody?.posts)) posts = pBody.posts as Array<{ alpha?: number; beta?: number; from?: string }>
+    }
+    earnedTpls.forEach((tpl, i) => {
+      const st = (tpl.own_stats as { n?: number; alpha?: number; beta?: number; from?: string } | undefined) ?? posts?.[i]
+      if (!st || st.from === "kind" || st.from === "none") return
+      const a = Number(st.alpha ?? 1), b = Number(st.beta ?? 1), n = typeof st.n === "number" ? Number(st.n) : Math.max(0, a + b - 2)
+      if (n >= 8 && a / (a + b) >= 0.85) gradFindings.push({ shape: GAP_SHAPE, gap_id: `graduation:${tpl.id.slice(0, 16)}`, status: "open", walkable: true, category: "resolver_graduation", severity: "low", repo: "local-tools-vessel", template_ref: tpl.id, summary: `Compiled activity_template ${tpl.id} reached n=${n.toFixed(0)} and mean=${(a / (a + b)).toFixed(2)} (>= 0.85); graduate into a deterministic local-tools-vessel resolver.` })
+    })
+  }
+  const lastLandSeq = obsRows.filter((r) => r.shape === "hop" && r.phase === "ended" && (r.output as Record<string, unknown> | undefined)?.shape === "gitLand").reduce((m, r) => Math.max(m, Number(r.seq ?? 0)), -1)
+  const reclaimSels = new Set(obsRows.filter((r) => r.shape === "hop" && r.phase === "ended" && (r.output as Record<string, unknown> | undefined)?.shape === "walkTreesReclaim").map((r) => String(r.selection_ref)))
+  const failedSels = new Set(rows.filter(debitedFailure).map((r) => String(r.selection_ref)))
   let written = 0, closed = 0
   if (pointer.write !== false) {
     for (const [gid, g] of latestGap) {
       if (g.status !== "open") continue
+      if (wtScan && gid.startsWith("maintenance:walk-trees:")) {
+        const pfx = gid.slice("maintenance:walk-trees:".length), cnt = wtScan.byPrefix.get(pfx) ?? 0
+        if (cnt <= 25) {
+          const opSel = rows.filter((s) => s.shape === "selection" && s.role === "walk" && s.seq > g.seq && !failedSels.has(s.id) && reclaimSels.has(s.id) && (String(s.root) === g.id || [s.pool_refs, s.input_refs].flat().map(String).includes(g.id))).sort((a, b) => a.seq - b.seq).at(-1)
+          if (opSel && await writeFn({ shape: "gapObservation", gap_id: gid, operational_verified: true, verified_selection_ref: opSel.id, before: "failed", after: "passed", clones_remaining: cnt, input_refs: [g.id, opSel.id] }, WRITER, "detector")) written++
+          if (await writeFn({ ...stripMeta(g), status: "closed", closed_reason: "operational_backlog_cleared" }, WRITER, "detector")) { written++; closed++ }
+        }
+        continue
+      }
       const row = g.category === "self_check" ? { shape: GAP_SHAPE, gap_id: g.gap_id, status: "closed", walkable: false, category: "self_check", closed_reason: "retired_self_check_detector" }
         : g.category === "posterior_drift" && !activeDrift.has(gid) && (hasSels || head - Number(g.seq ?? 0) >= 60) ? { shape: GAP_SHAPE, gap_id: g.gap_id, status: "closed", walkable: false, category: "posterior_drift", closed_reason: "cell_no_longer_repeating_in_window" }
+        : gid === "pull-sync-walk-trees-unreclaimed" && wtScan !== undefined && wtScan.total <= 50 ? { ...stripMeta(g), status: "closed", closed_reason: "walk_trees_reclaimed_below_threshold" }
         : (passObs.get(gid) ?? -1) > Number(g.seq ?? 0) ? { ...stripMeta(g), status: "closed", closed_reason: "counterfactual_gap_recheck_passed" }
-        : g.category === "code_soundness" && soundness.scanned.has(String(g.repo ?? "")) && !openSoundIds.has(gid) ? { ...stripMeta(g), status: "closed", closed_reason: "soundness_check_clean_on_head" } : undefined
+        : g.category === "code_soundness" && soundness.scanned.has(String(g.repo ?? "")) && !openSoundIds.has(gid) && (lastLandSeq < 0 || head - lastLandSeq >= 80) ? { ...stripMeta(g), status: "closed", closed_reason: "soundness_check_clean_on_head" } : undefined
       if (row && await writeFn(row, WRITER, "detector")) { written++; closed++ }
     }
-    for (const g of [...gaps, ...soundness.findings]) if (latestGap.get(String(g.gap_id))?.status !== "open" && await writeFn(g, WRITER, "detector")) written++
+    for (const g of [...gaps, ...soundness.findings, ...opFindings, ...gradFindings]) if (latestGap.get(String(g.gap_id))?.status !== "open" && await writeFn(g, WRITER, "detector")) written++
   }
-  return { shape: "posteriorDriftReport", ok: true, findings, gaps_count: gaps.length, soundness_count: soundness.findings.length, closed, written }
+  return { shape: "posteriorDriftReport", ok: true, findings, gaps_count: gaps.length, soundness_count: soundness.findings.length, operational_count: opFindings.length, graduation_count: gradFindings.length, closed, written }
 }

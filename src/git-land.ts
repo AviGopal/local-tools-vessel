@@ -1,4 +1,3 @@
-// git_land: pushes change clones to origin from a fresh trusted repo after fast-forward, protected-path, gitleaks, widening, and verdict checks.
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -20,8 +19,6 @@ export type Deps = {
 };
 const DEFAULTS: Deps = { find: madeClone, rows: readRows, transports: ["https"] };
 
-// How long one step here (a git command, the secrets scan, the typecheck) may take before it is stopped and counted as
-// not passed.
 const STEP_MS = 300_000;
 
 /** git as this vessel, in a repository it owns, with a HOME of its own (no user config) and, unless asked, no credential. */
@@ -46,7 +43,6 @@ export type Trusted = {
  * shell user writes (data, no config), so nothing of the clone's config, refs or index is read here.
  */
 export async function intoTrusted(cwd: string, made: Made, work: string, transports: string[]): Promise<Trusted | { error: string; stderr?: string }> {
-  // The shell user must reach the directory handed to it, so `work` can be passed through (not listed or written).
   chmodSync(work, 0o711);
   const drop = agentWritableDir(join(work, "drop"));
   const bundle = join(drop, "change.bundle");
@@ -94,7 +90,6 @@ export async function landClone(cwd: string, deps: Partial<Deps> = {}): Promise<
   const d = { ...DEFAULTS, ...deps };
   const made = await d.find(cwd);
   if ("error" in made) return made;
-  // Owner repository row names working branch; missing row is unserved repo debt.
   const repos = await d.rows({ shape: "repository", where: { repo: made.repo } });
   if (!Array.isArray(repos)) return repos;
   const owned = repos.filter((r) => r.role === "owner").sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0)).at(-1);
@@ -207,8 +202,6 @@ async function approved(d: Deps, made: Made, tree: string): Promise<{ id: string
   return { error: "no verdict approves this tree: a person's r 1 on the walk's whole diff of it, or a grader's r 1 from exactly the request and this tree's gitDiff, which says the tree typechecks, that no test of the whole suite that passed on the base fails on it (and, for a gap, that its check passes)" };
 }
 
-// Why a diff's suite does not let a grader's r 1 land it, naming the tests it turned red (the drafter's next attempt is
-// shown this refusal), or what kept the suite from saying.
 const suiteRefusal = (suite: { passed?: unknown; regressed?: unknown; why?: unknown } | undefined): string => {
   const red = Array.isArray(suite?.regressed) ? suite.regressed.map(String) : [];
   if (red.length > 0) return `tests that passed on the base fail on it: ${red.slice(0, 20).join("; ")}${red.length > 20 ? `; and ${red.length - 20} more` : ""}`;
@@ -216,8 +209,6 @@ const suiteRefusal = (suite: { passed?: unknown; regressed?: unknown; why?: unkn
   return suite === undefined ? "its gitDiff says nothing of the whole test suite" : "the whole test suite did not pass on it";
 };
 
-// What a grader reads to judge a change: the diff that would land, with the tree it lands as. A diff bigger than this
-// is cut and says so, so a grader never judges a part it was not shown as if it were the whole.
 const DIFF_MAX = 64 * 1024;
 
 const CHECK_OUT_MAX = 4 * 1024;
@@ -348,13 +339,6 @@ async function typecheckTree(t: Trusted, made: Made, dir: string | { why: string
   const quiet = silenced(patch, added.split("\n").filter(Boolean));
   if (quiet.length > 0) return { ran: false, passed: false, why: `the change silences the check in ${quiet.join(", ")}` };
   if (typeof dir !== "string") return { ran: false, passed: false, why: dir.why };
-  // Each project is compiled twice, under the base's own config there: on the base and on the change, each with the
-  // node's installed modules for its directory when there are any (resolution otherwise climbs to the root's), and any
-  // node_modules the change carried removed. The change is judged by the errors it ADDS: an error the base already has
-  // is the base's (counted on the row, never laid on the change). A project whose own package.json names packages this
-  // node has not installed for it, or whose base has an error that belongs to no file (the project as a whole cannot be
-  // compiled here: a type root or a dependency missing), is not checked: said so, with why, and not passed.
-  // --listFiles says which files the change's compile read, so a changed file no project compiles is named.
   const baseDir = await baseOut();
   const runs: ProjectRun[] = [];
   const covered = new Set<string>();
@@ -377,8 +361,6 @@ async function typecheckTree(t: Trusted, made: Made, dir: string | { why: string
       skipped.add(d);
       continue;
     }
-    // A base whose project read no source of its own (the change adds the project's first file) had nothing to compile:
-    // that is not a base that cannot compile, so it is taken as having no errors.
     const compiled = await compileProject(tsc, baseDir, d, config, own);
     const before = compiled.listed.some((f) => !f.split("/").includes("node_modules")) ? compiled : { ...compiled, errors: [], unplaced: [], exit_code: 0 };
     const after = await compileProject(tsc, dir, d, config, own);
@@ -401,14 +383,10 @@ async function typecheckTree(t: Trusted, made: Made, dir: string | { why: string
   }
   const uncovered = ts.filter((f) => existsSync(join(dir, f)) && !covered.has(f) && !skipped.has(ownerOf.get(f) ?? "\0"));
   const out = [...(uncovered.length > 0 ? [`not compiled by any TypeScript project of the base: ${uncovered.join(", ")}`] : []), ...said].join("\n");
-  // Nothing compiled: every project the change touches could not be compiled here. That is a check that did not run, not
-  // one that failed (a land grader read d929's passed false as "does not compile", agf_4x6rwwvu871p): ran false, checked
-  // false, no passed, and each project's why. git_land still lands only on passed true.
   if (runs.length > 0 && runs.every((x) => x.checked === false)) {
     return { ran: false, checked: false, why: said.join("; "), projects: runs, ...(uncovered.length > 0 ? { uncovered } : {}) };
   }
   const failed = runs.find((x) => !x.passed);
-  // the compiler's errors lead its output: keep the start
   return { ran: true, passed: failed === undefined && uncovered.length === 0, exit_code: failed?.exit_code ?? 0,
     out: out.slice(0, CHECK_OUT_MAX), truncated: out.length > CHECK_OUT_MAX, projects: runs, ...counts, ...(uncovered.length > 0 ? { uncovered } : {}) };
 }
@@ -426,7 +404,6 @@ async function compileProject(tsc: string, tree: string, d: string, config: stri
   const r = await asShellUser([realpathSync(process.execPath), tsc, "--noEmit", "--listFiles", "-p", at], tree);
   const lines = r.out.split("\n").map((l) => l.trimEnd()).filter((l) => l !== "");
   const listed = lines.filter((l) => l.startsWith("./")).map((l) => l.slice(2));
-  // every error the compiler gives counts, an installed package's included: one the base shares cancels in the comparison
   const errs = lines.filter((l) => !l.startsWith("./") && /\berror TS\d+:/.test(l));
   const errors = errs.filter((l) => /^[^\s(]+\(\d+,\d+\): error TS/.test(l));
   const unplaced = errs.filter((l) => !/^[^\s(]+\(\d+,\d+\): error TS/.test(l));
@@ -676,10 +653,7 @@ async function gapCheck(t: Trusted, repo: string, dir: string | { why: string },
     return operationalGapCheck(dir, gap, changed, opBaseOut);
   }
   if (gap.test_file === undefined) {
-    // a suite is its vessel's: another repository's suite says nothing of the gap, whatever names the two share
     if (gap.vessel !== repo) return { ...id, ran: false, passed: false, why: `the gap's suite is ${gap.vessel}'s, and this clone is of ${repo}` };
-    // the gap's check is the whole suite: its named tests red on the base and green on the tree, and no test that
-    // passed on the base red on the tree (a fix that turns the named tests green by breaking others does not pass)
     if (runs === undefined) return { ...id, ran: false, passed: false, why: "the whole suite was not run" };
     if ("why" in runs) return { ...id, ran: false, passed: false, why: runs.why, ...boundOf(runs) };
     const was = gap.only_tests.length === 0 ? runs.base.exit_code !== 0 : gap.only_tests.some((n) => !greenIn(runs.base, n));
@@ -884,7 +858,6 @@ export async function recheckGap(callId: string, selectionRef: string | undefine
   const commitEnded = (commitEndedBatches as Row[][]).flat();
   const commitHopMatch = episodeSelIds.has(landSelId) && commitEnded.some((h) => h.role === "walk" && commitCallIds.has(String(h.call_id)) && String((h.output as Record<string, unknown> | undefined)?.sha ?? "") === commit);
 
-  // Fetch origin into a trusted bare temp repo.
   const source = deps.sourceRoot
     ? join(deps.sourceRoot, repo)
     : repo === "super" ? containmentZones(process.env).supers[0] ?? "" : join(containmentZones(process.env).clones, repo);

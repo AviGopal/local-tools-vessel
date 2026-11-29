@@ -7,7 +7,7 @@ export type CompiledTemplate = { sig: { in: string[]; out: string[] }; calls: Ar
 const ROOT_GATES = new Set(["outcome", "land_verdict", "world_changed", "gap", "change_wanted", "request_acts"])
 const LITERAL_EDIT_TOOLS = new Set(["fs_edit", "fs_write", "code_replace_lines", "code_insert_after_line", "git_commit"])
 const LITERAL_KEYS = new Set(["old_string", "new_string", "content", "text", "message"])
-const STRIP_KEYS = new Set(["type", "writer", "role", "selection_ref", "input_refs", "call_id"])
+const STRIP_KEYS = new Set(["type", "writer", "role", "selection_ref", "input_refs"])
 const CTX_SHAPES = new Set(["gitDiff", "gitCommitResult", "gitWorktree", "change_wanted"])
 const META_KEYS = new Set(["id", "t", "writer", "role", "shape", "selection_ref"])
 const OUT_FIELDS = ["cwd", "tree", "sha", "commit", "head", "path", "repo", "call_id"]
@@ -48,7 +48,10 @@ export const compileEpisodeTraces = (pool: TraceRow[], rootId: string): Compiled
   const argsOf = (h: TraceRow): Record<string, unknown> => {
     if (typeof h.args === "object" && h.args !== null && !Array.isArray(h.args)) return h.args as Record<string, unknown>
     const sel = byId.get(String(h.selection_ref)), req = sel && typeof sel.from === "string" ? byId.get(sel.from) : undefined, ptr = req?.pointer
-    return typeof ptr === "object" && ptr !== null && !Array.isArray(ptr) ? Object.fromEntries(Object.entries(ptr as Record<string, unknown>).filter(([k]) => !STRIP_KEYS.has(k))) : {}
+    if (typeof ptr === "object" && ptr !== null && !Array.isArray(ptr)) return Object.fromEntries(Object.entries(ptr as Record<string, unknown>).filter(([k]) => !STRIP_KEYS.has(k)))
+    const fid = (sel?.frontier as { id?: unknown } | undefined)?.id, fRow = typeof fid === "string" ? byId.get(fid) : undefined
+    if (String(h.pointer_type) === "gap_recheck" && typeof fRow?.call_id === "string" && fRow.call_id !== "") return { call_id: fRow.call_id }
+    return {}
   }
   type Step = { seq: number; shape: string; rawArgs: Record<string, unknown>; out: Record<string, unknown>; outShape?: string }
   const steps: Step[] = starts.map((h) => {
@@ -111,22 +114,29 @@ const isEpRow = (r: TraceRow, rootId: string, mine: Set<string>): boolean =>
 
 const canonicalKey = (sig: unknown, calls: unknown): string => JSON.stringify({ sig, calls })
 
-const isPassingObs = (o: Record<string, unknown>): boolean =>
+const isCodeObs = (o: Record<string, unknown>): boolean =>
   o.before === "failed" && o.after === "passed" && o.on_branch === true && o.range_is_walks === true && o.check_files_untouched === true
+const isOpObs = (o: Record<string, unknown>): boolean =>
+  o.operational_verified === true && o.before === "failed" && o.after === "passed"
 
 const closedEpisodes = (pool: TraceRow[]): Map<string, string> => {
   const byId = new Map(pool.map((r) => [r.id, r])), out = new Map<string, string>(), epFirst = new Map<string, string>(), epKey = new Map<string, string>()
   const detGaps = pool.filter((x) => x.shape === "gap" && x.role === "detector" && x.gap_id !== undefined).sort((a, b) => a.seq - b.seq)
   for (const r of detGaps) { const gid = String(r.gap_id); if (r.status === "open") { const first = epFirst.get(gid) ?? r.id; epFirst.set(gid, first); epKey.set(r.id, `gap:${gid}:${first}`) } else epFirst.delete(gid) }
-  const addPassingObs = (obs: Record<string, unknown>, seq: number): void => {
-    if (!isPassingObs(obs)) return
+  const addPassingObs = (obs: Record<string, unknown>, seq: number, opAllowed: boolean): void => {
+    const op = opAllowed && isOpObs(obs)
+    if (!isCodeObs(obs) && !op) return
     const gid = String(obs.gap_id ?? ""), before = detGaps.filter((g) => String(g.gap_id) === gid && g.seq < seq && epKey.has(g.id)), targetEp = before.at(-1) ? epKey.get(before.at(-1)!.id) : undefined
-    if (targetEp !== undefined) for (const g of before) if (epKey.get(g.id) === targetEp) out.set(g.id, targetEp)
-    else for (const id of [obs.input_refs].flat().map(String)) if (byId.get(id)?.shape === "gap") out.set(id, epKey.get(id) ?? `gap:${gid}:${id}`)
+    if (targetEp !== undefined) {
+      const epRows = before.filter((g) => epKey.get(g.id) === targetEp)
+      if (op && epRows.some((g) => typeof g.repo === "string" && g.repo !== "")) return
+      for (const g of epRows) out.set(g.id, targetEp)
+    } else if (!op) for (const id of [obs.input_refs].flat().map(String)) if (byId.get(id)?.shape === "gap") out.set(id, epKey.get(id) ?? `gap:${gid}:${id}`)
   }
   for (const r of pool) {
-    if (r.role === "walk" && r.shape === "gapObservation") addPassingObs(r, r.seq)
-    if (r.role === "walk" && r.shape === "hop" && r.phase === "ended" && typeof r.output === "object" && r.output !== null && (r.output as Record<string, unknown>).shape === "gapObservation") addPassingObs(r.output as Record<string, unknown>, r.seq)
+    if (r.role === "walk" && r.shape === "gapObservation") addPassingObs(r, r.seq, false)
+    if (r.role === "detector" && r.shape === "gapObservation") addPassingObs(r, r.seq, true)
+    if (r.role === "walk" && r.shape === "hop" && r.phase === "ended" && typeof r.output === "object" && r.output !== null && (r.output as Record<string, unknown>).shape === "gapObservation") addPassingObs(r.output as Record<string, unknown>, r.seq, false)
     if (r.shape === "outcome" && r.role === "person" && Number(r.r) === 1) for (const id of [r.input_refs].flat().map(String)) for (const root of [byId.get(id)?.input_refs].flat().map(String)) if (byId.has(root)) out.set(root, out.get(root) ?? root)
   }
   return out
@@ -138,7 +148,7 @@ export const traceCompile = async (pointer: Record<string, unknown>, deps: { wri
   if (pool === undefined) {
     const headRes = await resolveRecords({ head: true })
     if ("error" in headRes) return { shape: "traceCompileResult", ok: false, error: headRes.error, templates: [], written: 0 }
-    const at = Number((headRes.body as { at_seq?: unknown })?.at_seq ?? 0), from = Math.max(0, at - (rootId ? 500 : 4000))
+    const hb = (headRes.body as { content?: { at_seq?: unknown }; at_seq?: unknown } | undefined), at = Number(hb?.content?.at_seq ?? hb?.at_seq ?? 0), from = Math.max(0, at - (rootId ? 500 : 4000))
     const batches = await Promise.all([
       ...(rootId ? [readRows({ ids: [rootId] }), readRows({ refs_to: rootId })] : [
         readRows({ shape: "stability", limit: 20 }), readRows({ shape: "credits", where: { target: "activity_template" } }), readRows({ shape: "activity_template" }),

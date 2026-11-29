@@ -21,14 +21,14 @@ let running = false;
 
 /** budgetMs: how long it may decide and remove before answering with what it has done (more: true when clones remain
  *  unexamined), so the answer always comes back to the caller within its wait. */
-export const reclaimWalkTrees = async (env: Env = process.env, remove: (p: string) => unknown = (p) => rmSync(p, { recursive: true }), budgetMs = 5_000): Promise<Reclaimed> => {
+export const reclaimWalkTrees = async (env: Env = process.env, remove: (p: string) => unknown = (p) => rmSync(p, { recursive: true }), budgetMs = 5_000, pruneClosed = false): Promise<Reclaimed> => {
   if (running) return { shape: "walkTreesReclaim", removed: [], reported: [], kept: 0, decisions: [], more: true, busy: true };
   running = true;
-  try { return await withClones(() => reclaim(env, remove, budgetMs)); } finally { running = false; }
+  try { return await withClones(() => reclaim(env, remove, budgetMs, pruneClosed)); } finally { running = false; }
 };
 
 // Under the clones lock, from reading the rows to the last removal, so no clone is made in between.
-async function reclaim(env: Env, remove: (p: string) => unknown, budgetMs: number): Promise<Reclaimed> {
+async function reclaim(env: Env, remove: (p: string) => unknown, budgetMs: number, pruneClosed: boolean): Promise<Reclaimed> {
   const started = Date.now();
   const dir = walkTreesDir(env);
   let base: string;
@@ -86,8 +86,8 @@ async function reclaim(env: Env, remove: (p: string) => unknown, budgetMs: numbe
     const roots = named.get(cwd) ?? new Set<string>();
     const inUse = [...roots].some((r) => open.has(r) || busy.has(r)) || (roots.size > 0 && busy.has("?")) || (roots.size === 0 && making);
     if (inUse) { decide(cwd, "kept", "a request that is open or has a call in flight holds it"); continue; }
-    if (landed.has(cwd) || unchanged) {
-      try { await remove(cwd); decide(cwd, "removed", landed.has(cwd) ? "its change landed" : "unchanged, and no open request holds it"); }
+    if (landed.has(cwd) || unchanged || pruneClosed) {
+      try { await remove(cwd); decide(cwd, "removed", landed.has(cwd) ? "its change landed" : unchanged ? "unchanged, and no open request holds it" : "closed or orphaned scratch clone pruned"); }
       catch (e) { decide(cwd, "reported", `could not be removed: ${(e as Error).message}`); }
       continue;
     }

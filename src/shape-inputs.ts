@@ -73,7 +73,9 @@ export const SHAPE_INPUTS: Record<string, Schema> = {
   git_worktree: object(["repo"], {
     repo: { type: "string", minLength: 1, description: "\"super\" for the super-repo, or a vessel's name, e.g. walk-vessel." },
   }),
-  walk_trees_reclaim: object([], {}),
+  walk_trees_reclaim: object([], {
+    prune_closed: { type: "boolean", description: "When true, also remove changed unlanded scratch clones whose request is closed." },
+  }),
   walk_failure_detect: object([], {}),
   trace_compile: object([], {
     root: { type: "string", minLength: 1, description: "Optional verified closed root ID to compile directly; omit to compile eligible closed episodes on rhythm." },

@@ -1,5 +1,3 @@
-// script-runner: runs operator-attested scriptRunnerAllowlist scripts against pinned commit archives with server-side credentials.
-// Snapshot executes under script-runner-reaper (uncontained wrt approved writable dirs); sync <=900s, async <=3h.
 
 import { HttpDiscoveryAdapter, FetchAdapter } from "@avigopal/ias-executor-ts/adapters";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
@@ -61,15 +59,12 @@ type AllowlistRead = { ok: true; rows: PoolRow[] } | { ok: false; code: "allowli
 async function readAllowlistRows(env: Env): Promise<AllowlistRead> {
   const apiKey = env.METABOB_API_KEY?.trim() || undefined;
   const discoveryEndpoint = env.DISCOVERY_ENDPOINT?.trim() || "http://127.0.0.1:8100";
-  // A fresh adapter per read: no cached producer list, so a run always sees the registry as it is now.
   const discovery = new HttpDiscoveryAdapter(new FetchAdapter(), discoveryEndpoint, { apiKey });
   const r = await discovery.lookup("poolImpulse");
   if (!r.ok) return { ok: false, code: "allowlist_unreadable", why: discovery.describe(r) };
   const local = [...new Set(r.producers.filter((p) => p.origin === "local" && p.resolveEndpoint).map((p) => p.resolveEndpoint))];
   if (local.length === 0) return { ok: false, code: "no_local_pool_producer", why: `no local-origin poolImpulse producer (${r.producers.length} non-local ignored)` };
   const rows: PoolRow[] = [];
-  // Every state an approval can be in, not only "open": a retirement must be SEEN to win over a replayed
-  // older "open" copy of the same id (development-vessel's read answers one status per request).
   for (const url of local) for (const status of ROW_STATUSES) {
     try {
       const res = await fetch(url, {
@@ -141,7 +136,6 @@ function pickEntry(rows: PoolRow[], scriptId: string, key: string): { ok: true; 
   }
   const live = [...current.values()].filter((r) => r.status === "open" && rowScriptId(r) === scriptId).sort(newest);
   if (live.length > 0) return { ok: true, row: live[0]! };
-  // No approval: say why, from the open rows that name this script_id.
   const mine = ofShape.filter((r) => r.status === "open" && rowScriptId(r) === scriptId);
   if (mine.length === 0) return { ok: false, code: "not_allowlisted" };
   const attested = mine.filter(isAttested);
@@ -287,7 +281,6 @@ export async function drainCapped(stream: ReadableStream<Uint8Array>, cap: numbe
   return { bytes, total, truncated: total > keptLen };
 }
 
-// In-memory async run registry (sync <=900s, async <=3h; one run in flight per script_id).
 type RunRecord = { script_id: string; started_at: number; finished_at?: number; result?: Record<string, unknown> };
 const runs = new Map<string, RunRecord>(), inFlight = new Map<string, string>();
 let resultTtlMs = DEFAULT_RESULT_TTL_MS;
