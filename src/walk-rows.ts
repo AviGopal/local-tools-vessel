@@ -1,7 +1,7 @@
 // Walk change-clone and row queries read from records via discovery under METABOB_API_KEY.
 export type Made = { cwd: string; repo: string; branch: string; base: string; super_base: string; origin_url: string };
 export type Row = { id: string; shape?: string; role?: string; pointer_type?: string; phase?: string; output?: Record<string, unknown>; [k: string]: unknown };
-export type Query = { shape?: string; where?: Record<string, unknown>; ids?: string[]; refs_to?: string; after_seq?: number; limit?: number };
+export type Query = { shape?: string; where?: Record<string, unknown>; ids?: string[]; refs_to?: string; after_seq?: number; limit?: number; stored?: boolean };
 
 export const writeRecord = async (row: Record<string, unknown>, writer: string, role: string): Promise<boolean> => {
   const discovery = process.env.DISCOVERY_ENDPOINT?.trim();

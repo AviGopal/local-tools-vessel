@@ -317,6 +317,16 @@ describe("walk_failure_detect and output nobody took", () => {
     await report();
     expect(gapRows()[0]).toMatchObject({ kind: "unused", roots: [`move:${EDIT}`] });
   });
+  it("[MUST-FAIL] under A2 (use undefined on consumed selection), >=6 later selections closes quiet UNUSED class", async () => {
+    rule({ min_count: 2, min_roots: 2, window_rows: 10, quiet_rows: 10 });
+    sel("r1", EDIT, 0); sel("r2", EDIT, 0);
+    await report();
+    filler(12);
+    sel("r3", EDIT); // use === undefined (consumed under A2), followed by 6 selections:
+    for (let i = 0; i < 6; i++) sel(`rx${i}`, "call/fs_write");
+    expect((await report()).classes.map((c) => c.action)).toEqual(["closed"]);
+    expect(gapRows().at(-1)).toMatchObject({ status: "closed", kind: "unused" });
+  });
 });
 
 describe("a filed class's name", () => {

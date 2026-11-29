@@ -10,8 +10,7 @@ export type Klass = { key: ClassKey; tool: string; class?: string; kind?: string
 const blamesOf = (f: Row): string => typeof f.blames === "string" ? f.blames : "unstamped"
 const band = (s: unknown): string => typeof s === "number" ? (s >= 500 ? "5xx" : s >= 400 ? "4xx" : s === 200 ? "200" : String(s)) : "none"
 
-// Every occurrence of a known value replaced by its name, longest values first (a path before its own prefix), by plain
-// string replacement: no pattern.
+// Replaces each known value with its field name, longest values first.
 export const signatureOf = (body: string, known: Array<[string, string]>): string => {
   let out = body
   for (const [name, value] of [...known].filter(([, v]) => v.length >= 3).sort((a, b) => b[1].length - a[1].length)) {
@@ -26,19 +25,13 @@ const flatArgs = (args: unknown, prefix = ""): Array<[string, string]> => {
     : typeof v === "number" ? [[prefix + k, String(v)] as [string, string]] : flatArgs(v, `${prefix}${k}.`))
 }
 
-/** The walk's failures grouped into classes. `ownRoots` maps a class to the roots its own gap's repair works on (every
- *  row of that gap is a root in turn): failures on them are not counted toward that class, so a repair's own failures
- *  never raise or reopen its own gap. A selection stamped unused counts only after `unusedAfter`, the window its
- *  failures are read in. */
+/** Groups walk failures into normalized structural classes; excludes each gap's own repair roots (`ownRoots`). */
 export const classesOf = (pool: Row[], ownRoots: Map<ClassKey, ReadonlySet<string>> = new Map(), unusedAfter = -1): Klass[] => {
   const started = new Map(pool.filter((r) => r.shape === "hop" && r.role === "walk" && r.phase === "started").map((h) => [String(h.call_id), h]))
   const sels = new Map(pool.filter((r) => r.shape === "selection").map((s) => [s.id, s]))
   const byId = new Map(pool.map((r) => [r.id, r]))
   const out = new Map<ClassKey, Klass>()
   for (const f of pool.filter((r) => r.shape === "failure" && r.role === "walk" && (typeof r.call_id === "string" || r.kind === STALL)).sort((a, b) => a.seq - b.seq)) {
-    // A root the walk said has no move (kind stall: no call, no selection of its own) is a class of its own: tool stall,
-    // its root the row's, keyed by its fields alone. Never work for the walk (a walk cannot repair its own stall): the
-    // gap is the fact that the root sat with no move, for whoever reads gaps.
     if (f.kind === STALL) {
       const key = new Bun.CryptoHasher("sha256").update(JSON.stringify([STALL, STALL])).digest("hex").slice(0, 24)
       const root = typeof f.root === "string" && f.root !== "" ? f.root : "move:stall"
@@ -54,8 +47,6 @@ export const classesOf = (pool: Row[], ownRoots: Map<ClassKey, ReadonlySet<strin
     const h = started.get(String(f.call_id))
     const sel = sels.get(String(f.selection_ref))
     const tool = h !== undefined ? String(h.pointer_type) : String(sel?.a ?? "unknown")
-    // The call's own values: a template call's args on its started hop, else (a direct call) the pointer of the request
-    // row its selection was made from, which is what the call was sent.
     const sent = h?.args !== undefined ? h.args : byId.get(String(sel?.from ?? ""))?.pointer
     const known: Array<[string, string]> = [
       ...flatArgs(sent),
@@ -63,24 +54,15 @@ export const classesOf = (pool: Row[], ownRoots: Map<ClassKey, ReadonlySet<strin
       ...[f.input_refs].flat().filter((x) => typeof x === "string").map((x, i) => [`input_ref.${i}`, String(x)] as [string, string]),
     ]
     const body = typeof f.body === "string" ? f.body : JSON.stringify(f.body ?? "")
-    // A produce's failure quotes the model's own output (an id it cited, a text it wrote), which differs on every call:
-    // it is classed by its fields alone (the step's kind of failure: refused, blames, status), never by its body. A tool's
-    // failure is what the tool said, classed by its body with the call's own values named.
     const produce = String(sel?.a ?? "").startsWith("produce/") || h?.kind === "produce"
-    // A tool that names the class of its own failure (the walk keeps it as the row's class field) is classed by that name
-    // and its fields, not by its body: the tool says which failures are the same, so any tool can say so with no change
-    // here, and its body's per-call words (a file's own lines, a line count) never split one class into many.
     const named = !produce && typeof f.class === "string" && f.class !== "" ? f.class : undefined
     const signature = produce || named !== undefined ? "" : signatureOf(body, known)
-    // Nor does its example carry those words: a gap row is a root producers read, and a model's quoted text there would
-    // be handed on as if it were the failure. A tool's body is the tool's own words.
     const example = produce ? "" : body.slice(0, 500)
     const fields = { kind: f.kind, refused: f.refused, blames: blamesOf(f), waits_for: f.waits_for } as Record<string, unknown>
     const s = (k: string) => typeof fields[k] === "string" ? String(fields[k]) : undefined
     const key = new Bun.CryptoHasher("sha256").update(JSON.stringify(named !== undefined
       ? [tool, named, s("kind"), s("refused"), s("blames"), s("waits_for"), band(f.status)]
       : [tool, s("kind"), s("refused"), s("blames"), s("waits_for"), band(f.status), signature])).digest("hex").slice(0, 24)
-    // A failure whose selection names no root is counted under its move (the template or call it ran), never dropped.
     const root = typeof sel?.root === "string" && sel.root !== "" ? sel.root : `move:${String(sel?.a ?? tool)}`
     if (ownRoots.get(key)?.has(root) === true) continue
     const unserved200 = f.status === 200 && f.waits_for === undefined && typeof f.unserved === "string" && f.unserved !== ""
@@ -92,9 +74,6 @@ export const classesOf = (pool: Row[], ownRoots: Map<ClassKey, ReadonlySet<strin
     k.example = example
     out.set(key, k)
   }
-  // A selection whose output nobody took (records' stamp, use r 0) is a class of its own: tool its move, kind unused,
-  // keyed by the move alone, its root the selection's. Code-fixable outer-horizon gap (walkable: true) so the walk
-  // can investigate and fix missing offer/consumer wiring.
   for (const s of pool.filter((r) => r.shape === "selection" && r.seq > unusedAfter && useOf(r) === 0).sort((a, b) => a.seq - b.seq)) {
     const tool = String(s.a ?? "unknown")
     const key = new Bun.CryptoHasher("sha256").update(JSON.stringify([UNUSED, tool])).digest("hex").slice(0, 24)

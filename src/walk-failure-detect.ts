@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-// walk_failure_detect: classifies walk failures into walkable/infra gap rows per failure_rule walk_failure.
 import { STALL, UNUSED, classesOf, useOf, type Klass, type Row } from "./walk-failure-classes";
 import { cutInWindow } from "./infra-window";
 import { resolveRecords, writeRecord } from "./walk-rows";
@@ -8,7 +7,6 @@ export const WRITER = "walk-failure-detector";
 const ROLE = "detector";
 const GAP_PREFIX = "walk-failure:";
 const RULE_TARGET = "walk_failure";
-// How much of a class a gap row carries: its newest failures as evidence, its roots, and the example body.
 const EVIDENCE = 10;
 
 type Rule = { min_count: number; min_roots: number; window_rows: number; quiet_rows: number; write: boolean };
@@ -38,7 +36,8 @@ const writeGap = (row: Record<string, unknown>): Promise<boolean> => writeRecord
 
 const exercised = (pool: Row[], k: Klass, after: number): boolean => {
   if (k.tool === STALL) return true
-  if (k.kind === UNUSED) return pool.some((r) => r.seq > after && r.shape === "selection" && String(r.a) === k.tool && useOf(r) === 1);
+  if (k.kind === UNUSED) return pool.some((r) => r.seq > after && r.shape === "selection" && String(r.a) === k.tool &&
+    (useOf(r) === 1 || (useOf(r) === undefined && pool.filter((x) => x.shape === "selection" && x.seq > r.seq).length >= 6)));
   const failed = new Set(pool.filter((r) => r.shape === "failure" && r.role === "walk").flatMap((f) => [String(f.call_id), String(f.selection_ref)]));
   return pool.some((r) => r.seq > after && r.role === "walk" && (
     (r.shape === "hop" && r.phase === "started" && String(r.pointer_type) === k.tool && !failed.has(String(r.call_id))) ||
@@ -70,11 +69,9 @@ export const detect = async (): Promise<Report> => {
   const mine = gaps.filter((g) => g.writer === WRITER && g.role === ROLE && String(g.gap_id ?? "").startsWith(GAP_PREFIX)).sort((a, b) => a.seq - b.seq);
   const latest = new Map<string, Row>(), rootsOf = new Map<string, Set<string>>(), episodeIdsOf = new Map<string, Set<string>>();
   for (const g of mine) {
-    const id = String(g.gap_id);
-    latest.set(id, g);
-    rootsOf.set(id.slice(GAP_PREFIX.length), (rootsOf.get(id.slice(GAP_PREFIX.length)) ?? new Set()).add(g.id));
-    if (g.status === "open") episodeIdsOf.set(id, (episodeIdsOf.get(id) ?? new Set<string>()).add(g.id));
-    else episodeIdsOf.delete(id);
+    const id = String(g.gap_id); latest.set(id, g)
+    rootsOf.set(id.slice(GAP_PREFIX.length), (rootsOf.get(id.slice(GAP_PREFIX.length)) ?? new Set()).add(g.id))
+    if (g.status === "open") episodeIdsOf.set(id, (episodeIdsOf.get(id) ?? new Set<string>()).add(g.id)); else episodeIdsOf.delete(id)
   }
   const selsById = new Map(asRead.filter((r) => r.shape === "selection").map((r) => [r.id, r]));
   const citesAny = (r: Row, ep: ReadonlySet<string>): boolean =>
@@ -88,11 +85,7 @@ export const detect = async (): Promise<Report> => {
     if (asRead.some((r) => r.shape === "failure" && r.role === "walk" && (r.kind === STALL || r.ends === STALL) && r.seq > cwSeq &&
       (citesAny(r, ep) || epSelIds.has(String(r.selection_ref ?? "")) || ep.has(String(selsById.get(String(r.selection_ref ?? ""))?.root ?? ""))))) return false;
     let lastActivitySeq = cwSeq;
-    for (const r of asRead) {
-      if ((r.shape === "selection" && epSelIds.has(r.id)) || (r.shape === "hop" && (epSelIds.has(String(r.selection_ref ?? "")) || citesAny(r, ep)))) {
-        if (r.seq > lastActivitySeq) lastActivitySeq = r.seq;
-      }
-    }
+    for (const r of asRead) if ((r.shape === "selection" && epSelIds.has(r.id)) || (r.shape === "hop" && (epSelIds.has(String(r.selection_ref ?? "")) || citesAny(r, ep)))) if (r.seq > lastActivitySeq) lastActivitySeq = r.seq
     return at - lastActivitySeq < rule.quiet_rows;
   };
   const windowFrom = Math.max(0, at - rule.window_rows);
