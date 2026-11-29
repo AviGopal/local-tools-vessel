@@ -106,6 +106,16 @@ describe("agentShellEnv", () => {
     const env = agentShellEnv(VESSEL_ENV, { SUBSTRATE_EXECUTION_ID: "exec_123" });
     expect(env.SUBSTRATE_EXECUTION_ID).toBe("exec_123");
   });
+
+  // proto-dict: the accumulator must be a null-prototype record, so inherited
+  // Object.prototype names never answer `in` lookups on the child env.
+  it("MUST-FAIL no Object.prototype keys leak into the env under in-lookups", () => {
+    const env = agentShellEnv(VESSEL_ENV, { SUBSTRATE_EXECUTION_ID: "exec_123" });
+    expect(Object.getPrototypeOf(env)).toBe(null);
+    for (const k of ["toString", "constructor", "hasOwnProperty", "valueOf", "__proto__"]) {
+      expect(k in env).toBe(false);
+    }
+  });
 });
 
 describe("(iv) both shell spawn sites use agentShellEnv", () => {
