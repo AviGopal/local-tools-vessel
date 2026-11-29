@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, it } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WALK_COMMITTER_EMAIL, WALK_COMMITTER_NAME } from "./git-commit.js";
@@ -339,5 +339,42 @@ describe("gap_recheck counterfactual verification & provenance (enablement-credi
       runShell: directShell,
     });
     expect("error" in rBadBranch && rBadBranch.error).toContain("no working branch");
+  });
+
+  it("[MUST-FAIL] brings up loopback via bun:ffi ioctl even when ip binary is absent from PATH", async () => {
+    const noIpBinDir = join(T, "no-ip-bin");
+    mkdirSync(noIpBinDir, { recursive: true });
+    for (const cmd of ["sh", "unshare", "setpriv"]) {
+      const p = Bun.which(cmd);
+      if (p) {
+        try { symlinkSync(p, join(noIpBinDir, cmd)); } catch {}
+      }
+    }
+    const hostSrv = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("host") });
+    const prevPath = process.env.PATH;
+    resetNetNamespaceProbe();
+    process.env.PATH = noIpBinDir;
+    try {
+      const probe = await probeNetNamespace(T);
+      expect(probe.ok).toBe(true);
+      expect(probe.exit_code).toBe(0);
+
+      const childCode = [
+        `const s = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok-ns") });`,
+        `const r1 = await fetch("http://127.0.0.1:" + s.port).then((r) => r.text());`,
+        `s.stop(true);`,
+        `let blocked = false;`,
+        `try { await fetch("http://127.0.0.1:${hostSrv.port}"); } catch { blocked = true; }`,
+        `console.log(JSON.stringify({ r1, blocked }));`,
+      ].join(" ");
+      const res = await asNetIsolatedShellUser([realpathSync(process.execPath), "-e", childCode], T, 15_000, true);
+      expect(res.not_runnable).toBeUndefined();
+      expect(res.exit_code).toBe(0);
+      expect(JSON.parse(res.out.trim())).toEqual({ r1: "ok-ns", blocked: true });
+    } finally {
+      process.env.PATH = prevPath;
+      resetNetNamespaceProbe();
+      hostSrv.stop(true);
+    }
   });
 });

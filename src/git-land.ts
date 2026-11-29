@@ -711,13 +711,33 @@ export async function asShellUser(argv: string[], dir: string, stepMs = STEP_MS)
 let cachedNetnsProbe: { ok: boolean; exit_code: number; out: string } | undefined;
 export const resetNetNamespaceProbe = (): void => { cachedNetnsProbe = undefined; };
 
+const LO_UP_JS = [
+  'import { dlopen, FFIType, ptr } from "bun:ffi";',
+  'const c = dlopen("libc.so.6", {',
+  '  socket: { args: [FFIType.i32, FFIType.i32, FFIType.i32], returns: FFIType.i32 },',
+  '  ioctl: { args: [FFIType.i32, FFIType.u64, FFIType.ptr], returns: FFIType.i32 },',
+  '  close: { args: [FFIType.i32], returns: FFIType.i32 },',
+  '});',
+  'const fd = c.symbols.socket(2, 2, 0);',
+  'if (fd < 0) process.exit(1);',
+  'const ifr = new Uint8Array(40);',
+  'ifr[0] = 0x6c; ifr[1] = 0x6f;',
+  'const dv = new DataView(ifr.buffer);',
+  'if (c.symbols.ioctl(fd, 0x8913, ptr(ifr)) !== 0) { c.symbols.close(fd); process.exit(1); }',
+  'dv.setInt16(16, dv.getInt16(16, true) | 0x9, true);',
+  'const rc = c.symbols.ioctl(fd, 0x8914, ptr(ifr));',
+  'c.symbols.close(fd);',
+  'if (rc !== 0) process.exit(1);',
+].join(" ");
+
 /**
  * Probe whether an unprivileged network namespace (`unshare -rn`) works as the shell user.
+ * Uses Bun FFI `ioctl(SIOCSIFFLAGS)` so `lo` comes up without requiring `iproute2` (`ip`).
  * `unshare -rn` MUST execute inside `setpriv` (never outside it), failing closed without host-network fallback.
  */
 export async function probeNetNamespace(dir: string): Promise<{ ok: boolean; exit_code: number; out: string }> {
   if (cachedNetnsProbe !== undefined) return cachedNetnsProbe;
-  const r = await asShellUser(["unshare", "-rn", "sh", "-c", 'PATH="$PATH:/usr/sbin:/sbin" ip link set lo up'], dir, 15_000);
+  const r = await asShellUser(["unshare", "-rn", realpathSync(process.execPath), "-e", LO_UP_JS], dir, 15_000);
   const res = { ok: r.exit_code === 0 && !r.signalled && !r.killed, exit_code: r.exit_code, out: r.out };
   if (!r.killed && !r.signalled) cachedNetnsProbe = res;
   return res;
@@ -739,7 +759,11 @@ export async function asNetIsolatedShellUser(argv: string[], dir: string, stepMs
       not_runnable: true,
     };
   }
-  return asShellUser(["unshare", "-rn", "sh", "-c", 'PATH="$PATH:/usr/sbin:/sbin" ip link set lo up && exec "$@"', "--", ...argv], dir, stepMs);
+  return asShellUser(
+    ["unshare", "-rn", "sh", "-c", '"$1" -e "$2" && shift 2 && exec "$@"', "--", realpathSync(process.execPath), LO_UP_JS, ...argv],
+    dir,
+    stepMs,
+  );
 }
 
 /**
