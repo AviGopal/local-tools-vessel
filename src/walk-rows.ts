@@ -1,21 +1,24 @@
-// The walk's record of a change clone, read from records through discovery. git_worktree's answer is the output of the
-// walk's ended hop for that call, so what a clone's base is lives in a row the shell user cannot write (it holds no
-// records key), not in a file beside the clone. A commit or a landing in a clone takes its base from that row.
-//
-// The read goes through discovery, the one configured endpoint, and under METABOB_API_KEY, which on a node is the node
-// key every vessel there holds: the same identity and route as every other service. With no discovery endpoint
-// configured the read is refused rather than sent to an address written here (index.ts and script-runner.ts still carry
-// such a fallback: named debt). A row with role walk is trusted as far as the node key is: any vessel on the node could
-// write one, a person key or the shell user (which holds no key) cannot.
-
+// Walk change-clone and row queries read from records via discovery under METABOB_API_KEY.
 export type Made = { cwd: string; repo: string; branch: string; base: string; super_base: string; origin_url: string };
 export type Row = { id: string; shape?: string; role?: string; pointer_type?: string; phase?: string; output?: Record<string, unknown>; [k: string]: unknown };
+export type Query = { shape?: string; where?: Record<string, unknown>; ids?: string[]; refs_to?: string; after_seq?: number; limit?: number };
 
-export type Query = { shape?: string; where?: Record<string, unknown>; ids?: string[] };
+export const writeRecord = async (row: Record<string, unknown>, writer: string, role: string): Promise<boolean> => {
+  const discovery = process.env.DISCOVERY_ENDPOINT?.trim();
+  if (!discovery) return false;
+  const key = process.env.METABOB_API_KEY ?? "";
+  try {
+    const r = await fetch(new URL("/resolve", discovery).href, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(key ? { Authorization: `ApiKey ${key}` } : {}) },
+      body: JSON.stringify({ pointer: { type: "record_write", row: { input_refs: [], ...row }, writer, role } }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    const out = (await r.json().catch(() => undefined)) as { role?: unknown } | undefined;
+    return r.ok && out?.role === role;
+  } catch { return false; }
+};
 
-/** Rows matching a records query (a shape, top-level field equality, ids), read from records through discovery. */
-// One request to records through discovery, under the node key: every read here goes through it, so none can drift
-// from the others in where it goes or how it says who is asking (records answers 401 to a request with no key).
 export const resolveRecords = async (pointer: Record<string, unknown>): Promise<{ ok: true; body: unknown } | { error: string }> => {
   const discovery = process.env.DISCOVERY_ENDPOINT?.trim();
   if (!discovery) return { error: "no discovery endpoint is configured: the walk's rows cannot be read" };
@@ -41,11 +44,6 @@ export const readRows = async (q: Query): Promise<Row[] | { error: string }> => 
   return Array.isArray(rows) ? (rows as Row[]) : { error: `records answered no list for ${q.shape ?? "the"} rows` };
 };
 
-/**
- * The walk's calls of one shape that ended, as their ended hop rows (which carry the call's output). An ended hop does not
- * name the shape called: its started hop does, under the same call_id, so each ended hop is joined to its started one.
- * (A row that names its own pointer_type counts too.) Only the walk's own rows.
- */
 export async function endedCalls(pointerType: string): Promise<Row[] | { error: string }> {
   const [started, ended] = await Promise.all([
     readRows({ shape: "hop", where: { pointer_type: pointerType, phase: "started" } }),
@@ -57,38 +55,21 @@ export async function endedCalls(pointerType: string): Promise<Row[] | { error: 
   return ended.filter((h) => h.role === "walk" && (h.pointer_type === pointerType || (h.pointer_type === undefined && calls.has(String(h.call_id)))));
 }
 
-/**
- * The one change clone the walk made at `cwd` and has not landed. A walk-written git_worktree row must name it: none
- * means git_worktree did not make it, and is refused. Several may (git_worktree's own, and where a refused landing says
- * the clone is); they must agree on the repo, branch, base and origin (rows that disagree are a collision, refused), and
- * the latest one's super_base, the super-repo HEAD whose hooks judge, is the one that holds. A field a row
- * does not carry is unknown there, not different: each field is compared over the rows that carry it and taken from the
- * newest of them, and each must be carried by at least one. `where`
- * matches top-level fields only, so the rows are git_worktree's ended hops and their cwd is matched here: a bounded set,
- * the clones made, not every hop.
- */
 export async function madeClone(cwd: string): Promise<Made | { error: string }> {
   const [made, moves] = await Promise.all([endedCalls("git_worktree"), readRows({ shape: "gitWorktree", where: { cwd } })]);
   if (!Array.isArray(made)) return made;
   if (!Array.isArray(moves)) return moves;
-  // Where a refused landing says the clone is (git-land.ts) is recorded by the walk as a gitWorktree row of its own (the
-  // walk writes it only for a shape the called vessel serves, and never cuts it as it cuts a long answer on the hop):
-  // read here, the walk's own rows for this cwd only.
-  const moved = moves.filter((r) => r.role === "walk" && r.cwd === cwd).map((r): Row => ({ ...r, output: r as Record<string, unknown> }))
-  const mine = [...made.filter((r) => r.role === "walk" && r.output?.cwd === cwd), ...moved].sort((a, b) => Number(a.seq) - Number(b.seq))
+  const moved = moves.filter((r) => r.role === "walk" && r.cwd === cwd).map((r): Row => ({ ...r, output: r as Record<string, unknown> }));
+  const mine = [...made.filter((r) => r.role === "walk" && r.output?.cwd === cwd), ...moved].sort((a, b) => Number(a.seq) - Number(b.seq));
   if (mine.length === 0) return { error: `no walk row records a clone made at ${cwd}: a commit or landing needs one` };
-  // A row written without a field (a refused land's record of where the clone is, before it carried them all) says
-  // nothing about that field: read as "" it would be a second clone here, and the clone refused for good.
   const carrying = (k: string) => mine.filter((r) => typeof r.output?.[k] === "string" && r.output[k] !== "");
   const same = (k: string) => new Set(carrying(k).map((r) => String(r.output?.[k]))).size <= 1;
-  // A clone's base never moves (git-worktree.ts): rows naming two bases at one place are two clones, a collision.
   if (!["repo", "branch", "origin_url", "base"].every(same)) {
     return { error: `${mine.length} walk rows record different clones made at ${cwd}: a commit or landing needs one` };
   }
   const landed = await endedCalls("git_land");
   if (!Array.isArray(landed)) return landed;
   if (landed.some((r) => r.role === "walk" && r.output?.cwd === cwd)) return { error: `the clone at ${cwd} has already landed` };
-  // Each from the newest row that carries it; one no row carries leaves the clone unknown, and nothing is committed in it.
   const s = (k: string) => String(carrying(k).at(-1)?.output?.[k] ?? "");
   if (!s("base") || !s("super_base") || !s("repo") || !s("branch") || !s("origin_url")) {
     return { error: `the rows for ${cwd} lack its base, repo, branch or origin` };

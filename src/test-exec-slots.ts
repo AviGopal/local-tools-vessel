@@ -1,73 +1,15 @@
-/**
- * A CROSS-PROCESS capacity bound for CPU-heavy test/typecheck commands run
- * through `sh()`.
- *
- * `compose-slots.ts` in development-vessel already bounds how many
- * `gap-compose.service` composes run at once (default cap 2), but it only
- * sees the compose lane. Any caller anywhere in the fleet can independently
- * ask this vessel's `sh()` to run `bun test` or `bun run typecheck` — a
- * verify step, an ad-hoc probe, a walk-dispatched check — and none of that
- * traffic goes through compose-slots at all. Measured 2026-08-30: 10+
- * concurrent `timeout 240 bun test` invocations under this vessel's cgroup
- * at once, continuously replacing each other, while the compose lane's own
- * slot count stayed at 1 of 2 — the compose cap was working correctly and
- * bounding a population that was never the dominant one.
- *
- * Same mechanism as compose-slots.ts, reused rather than reinvented: a
- * directory of numbered marker files, claimed with O_EXCL so the filesystem
- * (not an in-process lock) arbitrates simultaneous arrivals, reaped by
- * mtime or dead pid so a crashed holder cannot wedge capacity forever.
- *
- * FAILS OPEN, same reasoning as compose-slots.ts: a cap that cannot see the
- * filesystem must slow the fleet, never make it unable to verify itself.
- * `sh()`'s own caller (acquireTestSlotOrWait) also fails open after a bounded
- * wait — a command that can't get a slot in time still runs, just later,
- * rather than being refused outright.
- */
-
+// Cross-process O_EXCL file-lock capacity governor for CPU-heavy test/typecheck commands in sh(); fails open.
 import { mkdir, readdir, stat, unlink, writeFile } from "node:fs/promises";
 
-// Read at CALL time, not captured as a module-level constant. A frozen
-// `const SLOT_DIR = process.env[...]` binds to whatever value existed at
-// import time — before any test's beforeEach can set it — which is exactly
-// the bug class fixed elsewhere in the fleet today (substrate-gap.ts's
-// workspaceRoot): every test in this module's own suite silently operated on
-// the same real directory regardless of the per-test override it thought it
-// was setting, because the constant had already latched its value at import.
-function slotDir(): string {
-  return process.env["TEST_EXEC_SLOT_DIR"] ?? "/workspace/test-exec-slots";
-}
-
-/**
- * sh()'s own MAX_TIMEOUT_SEC is 900s (15 min) — the longest a single command
- * it runs may legally take. Staleness must exceed that with margin, same as
- * compose-slots.ts's ceiling-vs-staleness gap, so a slot is never reaped out
- * from under a command that is still legally running. Also read at call time
- * — see slotDir() above for why.
- */
-function slotStaleMs(): number {
-  return Number(process.env["TEST_EXEC_SLOT_STALE_MS"] ?? 20 * 60_000);
-}
-
+// Read env at call time so test overrides take effect.
+const slotDir = (): string => process.env["TEST_EXEC_SLOT_DIR"] ?? "/workspace/test-exec-slots";
+const slotStaleMs = (): number => Number(process.env["TEST_EXEC_SLOT_STALE_MS"] ?? 20 * 60_000);
 function capFromEnv(): number {
-  // Same reasoning as compose-slots.ts's capFromEnv: an invalid value must
-  // fall back to the default, never to "unlimited".
   const raw = Number(process.env["TEST_EXEC_MAX_CONCURRENT"] ?? 2);
   return Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : 2;
 }
-
-/**
- * Recognize the class of command this governor exists to bound: full test
- * runs and typechecks, the CPU-heavy multi-second-to-minutes commands that
- * caused the measured saturation. Deliberately narrow — gating every shell
- * command (git status, ls, cat) behind a cap of 2 would throttle the
- * vessel's ordinary, cheap work for no reason; only the expensive class
- * needs bounding.
- */
 export function isTestClassCommand(cmd: string): boolean {
-  return /\bbun\s+test\b|\bbun\s+run\s+typecheck\b|\btsc\b[^\n]*--noEmit|\bnpm\s+(?:test|run\s+typecheck)\b/.test(
-    cmd,
-  );
+  return /\bbun\s+test\b|\bbun\s+run\s+typecheck\b|\btsc\b[^\n]*--noEmit|\bnpm\s+(?:test|run\s+typecheck)\b/.test(cmd);
 }
 
 async function holderAlive(path: string): Promise<boolean> {

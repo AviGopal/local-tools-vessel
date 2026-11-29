@@ -75,6 +75,10 @@ export const SHAPE_INPUTS: Record<string, Schema> = {
   }),
   walk_trees_reclaim: object([], {}),
   walk_failure_detect: object([], {}),
+  trace_compile: object([], {
+    root: { type: "string", minLength: 1, description: "Optional verified closed root ID to compile directly; omit to compile eligible closed episodes on rhythm." },
+  }),
+  posterior_drift_check: object([], {}),
   code_find_function: object(["path", "name"], { path: PATH, name: { type: "string", minLength: 1, description: "The function's name." } }),
   code_find_import: object(["path", "module"], {
     path: PATH, module: { type: "string", minLength: 1, description: "The module specifier as imported, e.g. \"./calls\"." },
@@ -122,6 +126,8 @@ export const SHAPE_DESCRIPTIONS: Record<string, string> = {
   walk_trees_reclaim: "Removes the clones git_worktree made that nothing will use again (landed, or unchanged with no open " +
     "request), keeps the rest, and reports changed clones of closed requests; answers what it removed and reported.",
   gap_recheck: "Counterfactually re-verifies a landed git_land change by running the root detector gap's check on scrubbed base and commit trees in isolated namespaces; answers gapObservation.",
+  trace_compile: "Deterministically compiles a credited root episode's clean consumption sub-DAG into deduplicated parameterized activity_template candidates.",
+  posterior_drift_check: "Scans recent walk failures and selection posteriors for stagnant unmoved cells; answers posteriorDriftReport.",
 }
 
 // Which calls work in no one walk clone (index.ts wrapped): nothing is said of a clone for them. git_worktree makes
@@ -134,6 +140,8 @@ export const SHAPE_IN_CLONE: Record<string, "unwrapped"> = {
   walk_failure_detect: "unwrapped",
   gap_check: "unwrapped",
   gap_recheck: "unwrapped",
+  trace_compile: "unwrapped",
+  posterior_drift_check: "unwrapped",
 }
 export const wrapsClone = (name: string): boolean => SHAPE_IN_CLONE[name] !== "unwrapped"
 
@@ -152,6 +160,8 @@ export const SHAPE_ANSWERS: Record<string, string> = {
   gap_recheck: "gapObservation",
   walk_trees_reclaim: "walkTreesReclaim",
   walk_failure_detect: "walkFailureReport",
+  trace_compile: "traceCompileResult",
+  posterior_drift_check: "posteriorDriftReport",
   code_search: "codeSearchResult",
   code_insert_after_line: "codeInsertResult",
   code_replace_lines: "codeReplaceResult",

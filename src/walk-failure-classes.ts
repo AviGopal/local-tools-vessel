@@ -1,26 +1,12 @@
 // SPDX-License-Identifier: MIT
-// Walk failure classes: which of the walk's failures are the same failure, from the rows' own fields, never a pattern
-// over their words. A class is the tool (the started hop's pointer_type), the failure's kind, refused, blames and
-// waits_for, its status band, and its body with every value the call or its rows put there replaced by that value's
-// name: the call's own argument values (args[k] → <k>) and the failure row's own ids (its call_id, selection_ref and
-// input_refs). What is left is what the tool said, the same for every call that failed the same way.
+// Groups walk failures into normalized structural classes from row fields & redacted tool bodies.
 export type Row = { id: string; seq: number; shape: string; role?: string; [k: string]: unknown }
-/** The walk's word that a root offered no move for its owner's stall_rule selections (walk loop.ts stalls). */
 export const STALL = "stall"
-/** The kind of a selection records said made what nobody took: it stamps use {r, key} on a selection it reads when its
- *  fold judged that selection by its use (fold.ts useGrades), r 0 when no other move took its output within the owner's
- *  promise_window, r 1 when one did. This reads that stamp only, never a copy of records' rule. */
 export const UNUSED = "unused"
 export const useOf = (s: Row): unknown => (s.use as { r?: unknown } | undefined)?.r
 export type ClassKey = string
 export type Klass = { key: ClassKey; tool: string; class?: string; kind?: string; refused?: string; blames?: string; waits_for?: string;
   status_band: string; signature: string; example: string; failures: string[]; roots: string[]; first_seq: number; last_seq: number; infra: boolean }
-
-// Whom a failure blames is records' to say: it stamps blames on every walk failure row it stores (fold.ts blames), and
-// this reads that stamp only, never a copy of records' rule. A row written before the stamp is its own class, blames
-// "unstamped" (named debt: it leaves when no unstamped failure is left in a detector's window). A failure that blames
-// the callee (an outage, a timeout, a crash in what was called) is infra, the USER's
-// ruling: filed, not offered to the walk.
 const blamesOf = (f: Row): string => typeof f.blames === "string" ? f.blames : "unstamped"
 const band = (s: unknown): string => typeof s === "number" ? (s >= 500 ? "5xx" : s >= 400 ? "4xx" : s === 200 ? "200" : String(s)) : "none"
 

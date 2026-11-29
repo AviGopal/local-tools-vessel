@@ -1,55 +1,4 @@
-// shell-containment — the general shell must not write the LIVE super-repo clone.
-//
-// THE HOLE THIS CLOSES. Write containment (write-containment.ts) guards every file
-// tool that writes at a `path`, and git_commit. The general shell (`shell` / `bash` /
-// `shellResult`, and `bounded_shell`) was outside it: it runs `bash -c` with cwd =
-// WORKSPACE_ROOT, which on a substrate IS the live super-repo clone
-// (/workspace/git/super-repo). goal-host's universal-tool floor offered shellResult as
-// a read-only "inspect" tool, so a floor run (27c1c600, 09-30) created
-// /workspace/git/super-repo/GPT-5.md with a plain redirect — nothing between a
-// model-authored command and the clone pull-sync installs from.
-//
-// THE POLICY, and why it is this one. Every shell caller was enumerated before choosing:
-//   - goal-host's walk and floor (and its recipe / investigation / recompute seeds) run
-//     READ commands with RELATIVE paths that only resolve because cwd is the clone
-//     (`wc -l repos/x/src/a.ts`, `grep -rn … repos`). Relocating cwd to a scratch dir
-//     would break all of them, so cwd is KEPT.
-//   - The lane (development-vessel feature_compose, test_suite, perf_canary) carries no
-//     grant on its shell calls and legitimately WRITES through the shell: `rm -rf`/`cp`/
-//     `mkdir -p`/`ln -sfn` under the vessel runtime and compose staging, `git worktree
-//     add/remove/prune`, `bun install`, `rm -rf "$BW"` with cwd = the super-repo clone.
-//     Refusing every write in every protected zone would stop the lane, so the gate
-//     covers the ONE zone write-containment already says no tool ever writes: the live
-//     super-repo clone ("nothing lands there by a tool write").
-// So: a command is REFUSED when it has a write whose LITERAL target resolves into a
-// super-repo clone (a relative target against the effective cwd, or an absolute
-// path), or a git command that is not a read form whose repository (cwd, `cd X`,
-// `git -C X`, `--git-dir`, GIT_DIR) is inside one. Read commands run unchanged, with
-// the same cwd as before. In the other protected zones (vessel clones, compose worktrees,
-// runtime), a git command that would set a program git runs there (a config write, -c,
-// --config-env, a GIT_*/PAGER variable, a transport program option) is refused early,
-// with a reason, while the lane's ordinary writes there stay allowed.
-// WHAT CLOSES THAT CLASS IS NOT THIS CHECK. It is lexical and cannot be complete: a
-// wrapper it does not unwrap, a file written under .git, an exported GIT_DIR or a linked
-// worktree all reach the same config. What closes it is ownership: the zones, the super
-// clone and their .git are root's, and the shell runs as an unprivileged user that cannot
-// write them; a walk's clone is that user's own workspace, where every git a tool runs is
-// git as that same user (git-commit.ts git()), so a program planted there gains nothing;
-// and git as this vessel refuses a repository another user owns (git's ownership check,
-// which vesselGit never widens: root-git-foreign-repo.test.ts). This check gives the
-// early, explained refusal; it is not the boundary.
-//
-// A LANE GRANT bypasses the gate: a write grant (write-containment's HMAC, same key,
-// same TTL) signed over the exact cwd string the request sends. No caller mints one
-// yet; the lane's one call this refuses is feature_compose's in-tree materialization
-// (`git -C <super> checkout origin/dev -- repos/<v>`), which needs one to keep working.
-//
-// RESIDUAL (stated, not hidden). This is a lexical check over the command text, not a
-// sandbox: a target built from a variable or substitution (`> "$F"`, `$(…)`), or a
-// write made by an interpreter (`bun -e "…writeFileSync…"`), is not seen. Writes into
-// vessel runtime / push clones / compose worktrees through the shell are not gated
-// (the lane writes there without grants). The primary fix is upstream: the floor no
-// longer offers the shell at all.
+// shell-containment: lexical pre-check preventing shell/bounded_shell writes or non-read git commands into the live super-repo clone (unless carrying a write_grant), plus git exec-config blocks in protected zones.
 import { realpathSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
 import { containmentZones, verifyWriteGrant, WRITE_CONTAINMENT_ERROR, WRITE_GRANT_FIELD, zoneOf, type Env } from "./write-containment.js";
@@ -153,234 +102,103 @@ function realCwd(dir: string): string {
   try { return realpathSync(dir); } catch { return resolve(dir); }
 }
 
-/**
- * Should this shell command be refused? `cwd` is the directory the shell will start in
- * (absolute). Pure apart from realpath on directories.
- */
+// Lexical guard against shell writes into the live super-repo clone (realcwd, backticks, inline interp, writers, redirects, non-read git).
 export function containShell(command: string, cwd: string, opts: { env: Env; rawCwd?: string; grant?: unknown; now?: number }): ShellVerdict {
-  const zones = containmentZones(opts.env);
-  const supers = zones.supers;
+  const zones = containmentZones(opts.env), supers = zones.supers;
   if (supers.length === 0) return { ok: true };
   if (verifyWriteGrant(opts.env.METABOB_API_KEY, opts.rawCwd ?? cwd, opts.grant, opts.now)) return { ok: true };
-  const superOf = (p: string): string | null => {
-    for (const s of supers) if (within(p, s)) return s;
-    return null;
-  };
-  // A backtick substitution runs its body as a command of its own: it is gated as one, wherever it sits in a word.
-  for (const m of command.matchAll(/`([^`]*)`/g)) {
-    const v = containShell(m[1]!, cwd, opts);
-    if (!v.ok) return v;
-  }
-  // Opaque inline programs and command substitutions — fail closed inside the live super-repo clone.
-  {
-    const root = superOf(realCwd(cwd));
-    if (root) {
-      // Catch command substitutions that launch an inline interpreter program: echo $(python -c ...), backticks, etc.
-      const inlineInterpSub = /\$\((?:[^)]*\b(python3?|ruby|perl|node|bun|php|lua|Rscript)\b[^)]*? -[cer]\b[^)]*)\)/;
-      const backtickInterpSub = /`[^`]*\b(python3?|ruby|perl|node|bun|php|lua|Rscript)\b[^`]*? -[cer]\b[^`]*`/;
-      if (inlineInterpSub.test(command) || backtickInterpSub.test(command)) {
-        return { ok: false, reason: WRITE_CONTAINMENT_ERROR };
+  const superOf = (p: string): string | null => supers.find((s) => within(p, s)) ?? null;
+  for (const m of command.matchAll(/`([^`]*)`/g)) { const v = containShell(m[1]!, cwd, opts); if (!v.ok) return v; }
+  if (superOf(realCwd(cwd))) {
+    if (/\$\((?:[^)]*\b(python3?|ruby|perl|node|bun|php|lua|Rscript)\b[^)]*? -[cer]\b[^)]*)\)/.test(command) || /`[^`]*\b(python3?|ruby|perl|node|bun|php|lua|Rscript)\b[^`]*? -[cer]\b[^`]*`/.test(command)) {
+      return { ok: false, reason: WRITE_CONTAINMENT_ERROR };
+    }
+    const isAssign = (w: string): boolean => { const eq = w.indexOf("="); return eq > 0 && /^[A-Za-z_][A-Za-z0-9_]*$/.test(w.slice(0, eq)); };
+    const refuse = (): ShellVerdict => ({ ok: false, reason: WRITE_CONTAINMENT_ERROR });
+    for (const words of segments(command)) {
+      let i = 0;
+      while (i < words.length && isAssign(words[i]!)) i++;
+      if (i >= words.length) continue;
+      const cmd = words[i]!;
+      if (!literal(cmd)) return refuse();
+      const base = cmd.slice(cmd.lastIndexOf("/") + 1), rest = words.slice(i + 1);
+      if (base === "sh" || base === "bash") {
+        const ci = rest.findIndex((w) => w === "-c");
+        if (ci !== -1 && rest[ci + 1]) { const v = containShell(rest[ci + 1]!, cwd, opts); if (!v.ok) return v; }
       }
-
-      const segs2 = segments(command);
-      const isAssign = (w: string): boolean => {
-        const eq = w.indexOf("=");
-        if (eq <= 0) return false;
-        const name = w.slice(0, eq);
-        return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name);
-      };
-      const refuse = (): ShellVerdict => ({ ok: false, reason: WRITE_CONTAINMENT_ERROR });
-
-      for (const words of segs2) {
-        if (words.length === 0) continue;
-        // Skip any leading NAME=VALUE assignments; a pure-assignment segment is allowed.
-        let i = 0;
-        while (i < words.length && isAssign(words[i]!)) i++;
-        if (i >= words.length) continue; // assignment-only segment (e.g., BASE_REF=$(git ...))
-
-        const cmd = words[i]!;
-        // Command word produced by substitution or tilde expansion? Fail closed in the live clone.
-        if (!literal(cmd)) return refuse();
-
-        const base = cmd.slice(cmd.lastIndexOf("/") + 1);
-        const rest = words.slice(i + 1);
-        const has = (f: string) => rest.includes(f);
-
-        // Recurse minimal check through sh/bash -c '...'
-        if (base === "sh" || base === "bash") {
-          const ci = rest.findIndex((w) => w === "-c");
-          if (ci !== -1 && rest[ci + 1]) {
-            const inner = rest[ci + 1]!;
-            const v = containShell(inner, cwd, { env: opts.env, rawCwd: opts.rawCwd, grant: opts.grant, now: opts.now });
-            if (!v.ok) return v;
-          }
-        }
-
-        // Inline program flags for common interpreters — fail closed in the live clone.
-        if (["python", "python3", "ruby", "perl", "node", "bun", "php", "lua", "Rscript"].includes(base)) {
-          if (has("-c") || has("-e") || has("-r")) return refuse();
-        }
-
-        // tclsh reading program from stdin (no script arg) — fail closed.
-        if (base === "tclsh" && rest.length === 0) return refuse();
-
-        // awk/gawk inline programs: refuse obvious writey forms (redirection, system()).
-        if (base === "awk" || base === "gawk") {
-          if (!rest.some((w) => w === "-f")) {
-            let pj = 0;
-            while (pj < rest.length && rest[pj]!.startsWith("-")) pj++;
-            const prog = rest[pj];
-            if (typeof prog === "string") {
-              if (prog.includes(">") || /system\s*\(/.test(prog)) return refuse();
-            }
-          }
-        }
+      if (["python", "python3", "ruby", "perl", "node", "bun", "php", "lua", "Rscript"].includes(base) && (rest.includes("-c") || rest.includes("-e") || rest.includes("-r"))) return refuse();
+      if (base === "tclsh" && rest.length === 0) return refuse();
+      if ((base === "awk" || base === "gawk") && !rest.includes("-f")) {
+        let pj = 0; while (pj < rest.length && rest[pj]!.startsWith("-")) pj++;
+        const prog = rest[pj];
+        if (typeof prog === "string" && (prog.includes(">") || /system\s*\(/.test(prog))) return refuse();
       }
     }
   }
-  // The directory relative words resolve against. Null once a `cd` goes somewhere we
-  // cannot evaluate (`cd "$ROOT"`): relative targets are then unknown, not the clone.
   let dir: string | null = realCwd(cwd);
-  // EARLY writer checks for unlisted commands: sort -o, find -delete/-exec, xargs writers, perl -i/-pi, and patch.
-  // These run before the legacy path-based writers and redirection checks.
   const __checkPath = (w: string | undefined): { target: string; root: string } | null => {
     if (!w || !literal(w)) return null;
-    const base = dir ?? realCwd(cwd);
-    const abs = isAbsolute(w) ? w : resolve(base, w);
+    const abs = isAbsolute(w) ? w : resolve(dir ?? realCwd(cwd), w);
     let rp = abs;
-    try { rp = realpathSync(abs); } catch { /* best-effort */ }
+    try { rp = realpathSync(abs); } catch {}
     const root = superOf(rp);
     return root ? { target: rp, root } : null;
   };
   const __earlyRefuse = (what: string, target: string, root: string): ShellVerdict => ({
-    ok: false,
-    reason: `${WRITE_CONTAINMENT_ERROR}: shell ${what} targets ${target}, inside the live super-repo clone ${root}; the shell may read there but nothing lands in the live clone by a tool write — land a change as a commit through the lane`,
+    ok: false, reason: `${WRITE_CONTAINMENT_ERROR}: shell ${what} targets ${target}, inside the live super-repo clone ${root}; the shell may read there but nothing lands in the live clone by a tool write — land a change as a commit through the lane`,
   });
-  const __segs = segments(command);
-  for (const words of __segs) {
+  for (const words of segments(command)) {
     if (words.length === 0) continue;
-    const cmd0 = words[0]!;
-    const base = cmd0.slice(cmd0.lastIndexOf("/") + 1);
-
-    // patch: writes the working tree (optionally -d DIR)
+    const cmd0 = words[0]!, base = cmd0.slice(cmd0.lastIndexOf("/") + 1);
     if (base === "patch") {
       const di = words.findIndex((w) => w === "-d");
-      if (di !== -1) {
-        const hit = __checkPath(words[di + 1]);
-        if (hit) return __earlyRefuse("'patch -d'", hit.target, hit.root);
-      } else if (dir) {
-        const s = superOf(dir);
-        if (s) return __earlyRefuse("'patch'", dir, s);
-      }
+      if (di !== -1) { const hit = __checkPath(words[di + 1]); if (hit) return __earlyRefuse("'patch -d'", hit.target, hit.root); }
+      else if (dir) { const s = superOf(dir); if (s) return __earlyRefuse("'patch'", dir, s); }
     }
-
-    // sort -o FILE
     if (base === "sort") {
       for (let i = 1; i < words.length; i++) {
-        const w = words[i]!;
-        if (w === "-o") {
-          const hit = __checkPath(words[i + 1]);
-          if (hit) return __earlyRefuse("'sort -o'", hit.target, hit.root);
-          break;
-        }
-        if (w.startsWith("-o") && w.length > 2) {
-          const hit = __checkPath(w.slice(2));
-          if (hit) return __earlyRefuse("'sort -o'", hit.target, hit.root);
-          break;
-        }
+        const w = words[i]!, hit = w === "-o" ? __checkPath(words[i + 1]) : (w.startsWith("-o") && w.length > 2) ? __checkPath(w.slice(2)) : null;
+        if (hit) return __earlyRefuse("'sort -o'", hit.target, hit.root);
+        if (w === "-o" || (w.startsWith("-o") && w.length > 2)) break;
       }
     }
-
-    // perl -i / -pi (in-place)
-    if (base === "perl") {
-      let hasI = false;
-      for (let i = 1; i < words.length; i++) {
-        const w = words[i]!;
-        if (w === "-i" || (w.startsWith("-") && /-.*i/.test(w))) { hasI = true; break; }
-      }
-      if (hasI) {
-        for (let i = 1; i < words.length; i++) {
-          const w = words[i]!;
-          if (w.startsWith("-")) continue;
-          const hit = __checkPath(w);
-          if (hit) { return __earlyRefuse("'perl -i'", hit.target, hit.root); }
-        }
-        if (dir) {
-          const s = superOf(dir);
-          if (s) return __earlyRefuse("'perl -i'", dir, s);
-        }
-      }
+    if (base === "perl" && words.slice(1).some((w) => w === "-i" || (w.startsWith("-") && /-.*i/.test(w)))) {
+      for (const w of words.slice(1)) { if (!w.startsWith("-")) { const hit = __checkPath(w); if (hit) return __earlyRefuse("'perl -i'", hit.target, hit.root); } }
+      if (dir) { const s = superOf(dir); if (s) return __earlyRefuse("'perl -i'", dir, s); }
     }
-
-    // find -delete or -exec/-execdir writers
     if (base === "find") {
-      const roots: string[] = [];
-      let i = 1;
+      const roots: string[] = []; let i = 1;
       while (i < words.length && !words[i]!.startsWith("-")) { roots.push(words[i]!); i++; }
       if (roots.length === 0) roots.push(".");
-      const targetsInSuper = roots.some((r) => !!__checkPath(r));
       let destructive = false;
-      for (let j = i; j < words.length; j++) {
+      for (let j = i; j < words.length && !destructive; j++) {
         const w = words[j]!;
-        if (w === "-delete") { destructive = true; break; }
-        if (w === "-exec" || w === "-execdir") {
-          const sub = words[j + 1];
-          if (typeof sub === "string") {
-            const b = sub.slice(sub.lastIndexOf("/") + 1);
-            if (b === "rm" || b === "mv" || b === "cp") { destructive = true; break; }
-            if (b === "sed") {
-              let k = j + 2;
-              while (k < words.length && words[k] !== ";") {
-                const a = words[k]!;
-                if (a === "-i" || a.startsWith("-i")) { destructive = true; break; }
-                k++;
-              }
-              if (destructive) break;
-            }
-          }
+        if (w === "-delete") destructive = true;
+        else if ((w === "-exec" || w === "-execdir") && typeof words[j + 1] === "string") {
+          const b = words[j + 1]!.slice(words[j + 1]!.lastIndexOf("/") + 1);
+          if (b === "rm" || b === "mv" || b === "cp") destructive = true;
+          else if (b === "sed") for (let k = j + 2; k < words.length && words[k] !== ";"; k++) if (words[k]!.startsWith("-i")) { destructive = true; break; }
         }
       }
-      if (destructive && targetsInSuper) {
-        for (const r of roots) {
-          const hit = __checkPath(r);
-          if (hit) return __earlyRefuse("'find'", hit.target, hit.root);
-        }
-      }
+      if (destructive && roots.some((r) => !!__checkPath(r))) for (const r of roots) { const hit = __checkPath(r); if (hit) return __earlyRefuse("'find'", hit.target, hit.root); }
     }
-
-    // xargs writers (rm/mv/cp or sed/perl with in-place)
     if (base === "xargs") {
       let i = 1;
-      while (i < words.length && words[i]!.startsWith("-")) {
-        const opt = words[i]!;
-        if (XARGS_VALUE_OPTIONS.includes(opt) && i + 1 < words.length) { i += 2; continue; }
-        i++;
-      }
+      while (i < words.length && words[i]!.startsWith("-")) i += (XARGS_VALUE_OPTIONS.includes(words[i]!) && i + 1 < words.length) ? 2 : 1;
       const sub = words[i];
       if (typeof sub === "string") {
-        const b = sub.slice(sub.lastIndexOf("/") + 1);
-        let isWriter = b === "rm" || b === "mv" || b === "cp";
+        const b = sub.slice(sub.lastIndexOf("/") + 1), isWriter = b === "rm" || b === "mv" || b === "cp";
         let sedI = false, perlI = false;
         if (b === "sed" || b === "perl") {
-          for (let j = i + 1; j < words.length; j++) {
+          for (let j = i + 1; j < words.length && words[j] !== ";"; j++) {
             const a = words[j]!;
-            if (a === ";") break;
             if (a === "{}" || a.includes("{}")) continue;
-            if (a.startsWith("-")) {
-              if (b === "sed" && (a === "-i" || a.startsWith("-i"))) sedI = true;
-              if (b === "perl" && (a === "-i" || /-.*i/.test(a))) perlI = true;
-              continue;
-            }
+            if (a.startsWith("-")) { if (b === "sed" && a.startsWith("-i")) sedI = true; if (b === "perl" && (a === "-i" || /-.*i/.test(a))) perlI = true; continue; }
             const hit = __checkPath(a);
             if (hit && (isWriter || sedI || perlI)) return __earlyRefuse(`'xargs ${b}'`, hit.target, hit.root);
           }
         }
-        if (isWriter || sedI || perlI) {
-          if (dir) {
-            const s = superOf(dir);
-            if (s) return __earlyRefuse(`'xargs ${b}'`, dir, s);
-          }
-        }
+        if ((isWriter || sedI || perlI) && dir) { const s = superOf(dir); if (s) return __earlyRefuse(`'xargs ${b}'`, dir, s); }
       }
     }
   }

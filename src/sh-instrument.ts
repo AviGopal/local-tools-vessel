@@ -1,22 +1,4 @@
-/**
- * OBSERVE-ONLY LINES PER sh() CALL: `[sh-instrument] {"phase":"start",...}` at spawn and
- * `[sh-instrument] {"phase":"end",...}` on return or throw, paired by `call_id`.
- *
- * Why it exists (2026-10-20): feature_compose's main verify asks sh() for a 720 s
- * bound, yet every single-verify compose measured got EMPTY stdout back 300-359 s
- * after its request, while a bare `sleep 320; echo done` with the same bound
- * answers fine at 320 s. Source and behaviour disagree, so before anything is
- * changed this records, for every real call, the bound sh() actually applied, how
- * long the test-slot wait took, when bash exited versus when its pipes reached EOF
- * (an orphan that inherited stdout keeps the read open after bash is gone), how the
- * call ended, and what it left running.
- *
- * It must never change what sh() does or returns: every entry point swallows its
- * own errors, and a probe that cannot open is a no-op. It never logs command text,
- * stdout/stderr content, env, or /proc/<pid>/cmdline|environ: only a hash of the
- * command, the basename of its first non-assignment word, byte counts, and for
- * survivors pid/comm/pgid/age read from /proc/<pid>/stat and /proc/<pid>/comm.
- */
+// Observe-only `[sh-instrument]` start/end JSON probe lines paired by call_id (errors swallowed; logs hash + argv0_base, never raw cmd/env).
 import { createHash, randomBytes } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 
@@ -143,40 +125,23 @@ class Tracker {
       if (kids.length === 0) return;
       const job = readStat(kids[0]!);
       if (!job) return;
-      this.jobPgid = job.pgid;
-      this.seen.set(job.pid, job.start);
+      this.jobPgid = job.pgid; this.seen.set(job.pid, job.start);
       if (kids[1] !== undefined) this.watchdogPgid = readStat(kids[1])?.pgid ?? null;
     }
-    // Descendants of every job process seen so far (one /proc pass).
-    const stats = allStats();
     const kidsOf = new Map<number, ProcStat[]>();
-    for (const st of stats) { const l = kidsOf.get(st.ppid) ?? []; l.push(st); kidsOf.set(st.ppid, l); }
+    for (const st of allStats()) { const l = kidsOf.get(st.ppid) ?? []; l.push(st); kidsOf.set(st.ppid, l); }
     const stack = [...this.seen.keys()];
-    while (stack.length) {
-      for (const c of kidsOf.get(stack.pop()!) ?? []) {
-        if (c.pgid === this.watchdogPgid || this.seen.has(c.pid)) continue;
-        this.seen.set(c.pid, c.start);
-        stack.push(c.pid);
-      }
-    }
+    while (stack.length) for (const c of kidsOf.get(stack.pop()!) ?? []) if (c.pgid !== this.watchdogPgid && !this.seen.has(c.pid)) { this.seen.set(c.pid, c.start); stack.push(c.pid); }
   }
-
-  stop(): void {
-    this.stopped = true;
-    if (this.timer) clearTimeout(this.timer);
-  }
-
+  stop(): void { this.stopped = true; if (this.timer) clearTimeout(this.timer); }
   survivors(): { tracked: boolean; count: number; procs: Array<{ pid: number; comm: string; pgid: number; age_s: number }>; watchdogLeft: number } {
     if (this.jobPgid === null) return { tracked: false, count: 0, procs: [], watchdogLeft: 0 };
-    const up = uptimeSec();
-    const procs: Array<{ pid: number; comm: string; pgid: number; age_s: number }> = [];
-    let count = 0;
-    let watchdogLeft = 0;
+    const up = uptimeSec(), procs: Array<{ pid: number; comm: string; pgid: number; age_s: number }> = [];
+    let count = 0, watchdogLeft = 0;
     for (const st of allStats()) {
       if (st.pid === process.pid) continue;
       if (this.watchdogPgid !== null && st.pgid === this.watchdogPgid) { watchdogLeft++; continue; }
-      const inJob = st.pgid === this.jobPgid || this.seen.get(st.pid) === st.start;
-      if (!inJob) continue;
+      if (st.pgid !== this.jobPgid && this.seen.get(st.pid) !== st.start) continue;
       count++;
       if (procs.length < 10) procs.push({ pid: st.pid, comm: comm(st.pid), pgid: st.pgid, age_s: Math.round((up - st.start / CLK_TCK) * 10) / 10 });
     }
@@ -184,108 +149,51 @@ class Tracker {
   }
 }
 
-/**
- * end_kind is inferred, and the inference is only as strong as this:
- * - signal_abort: the AbortSignal backstop (bound + 5 s) fired; Bun then kills bash itself.
- * - error: spawn or the reads threw.
- * - group_kill: the watchdog `__killtree`s the job with SIGKILL, so `wait $__cpid` yields
- *   128+9 and the wrapper exits 137. It is called group_kill only when that 137 arrives
- *   at or after the bound (250 ms slack for scheduling): a 137 earlier is someone else's
- *   SIGKILL (e.g. the OOM killer), not the watchdog's.
- * - killed_unknown: bash itself died by a signal, or the exit code is 128+n without
- *   matching the watchdog's timing. It also covers a command that merely chose to
- *   `exit 13x`; that cannot be told apart from outside.
- * - normal_exit: anything else, including non-zero exits.
- */
 export function inferEndKind(o: { aborted: boolean; threw: boolean; signal: string | null; exitCode: number | null; spawnToExitMs: number | null; effectiveTimeoutSec: number }): EndKind {
   if (o.aborted) return "signal_abort";
   if (o.threw) return "error";
   if (o.exitCode === 137 && o.spawnToExitMs !== null && o.spawnToExitMs >= o.effectiveTimeoutSec * 1000 - 250) return "group_kill";
-  if (o.signal || (o.exitCode !== null && o.exitCode >= 128)) return "killed_unknown";
-  return "normal_exit";
+  return (o.signal || (o.exitCode !== null && o.exitCode >= 128)) ? "killed_unknown" : "normal_exit";
 }
 
 function openProbe(input: ShProbeInput): ShProbe {
-  const t0 = Date.now();
-  let tSlot: number | null = null;
-  let tSpawn: number | null = null;
-  let tExit: number | null = null;
-  let tEof: number | null = null;
-  const tracker = new Tracker();
-  // Fields both lines carry. call_id pairs a start with its end, so a hung call reads
-  // as a start with no end rather than as nothing at all.
-  const ident = () => ({
-    call_id: randomBytes(6).toString("hex"),
-    cmd_sha12: cmdSha12(input.cmd),
-    argv0_base: argv0Base(input.cmd),
-    caller_tag: safeId(input.callerTag),
-    execution_id: safeId(input.executionId),
-  });
+  const t0 = Date.now(), tracker = new Tracker();
+  let tSlot: number | null = null, tSpawn: number | null = null, tExit: number | null = null, tEof: number | null = null;
+  const ident = () => ({ call_id: randomBytes(6).toString("hex"), cmd_sha12: cmdSha12(input.cmd), argv0_base: argv0Base(input.cmd), caller_tag: safeId(input.callerTag), execution_id: safeId(input.executionId) });
   let id: ReturnType<typeof ident> | null = null;
   const bounds = () => ({
     effective_timeout_sec: input.effectiveTimeoutSec,
     requested_timeout_sec: typeof input.requestedTimeoutSec === "number" && Number.isFinite(input.requestedTimeoutSec) ? input.requestedTimeoutSec : null,
-    test_class: input.testClass,
-    slot_wait_ms: input.testClass && tSlot !== null ? tSlot - t0 : 0,
+    test_class: input.testClass, slot_wait_ms: input.testClass && tSlot !== null ? tSlot - t0 : 0,
   });
   return {
     slotAcquired() { tSlot = Date.now(); },
     spawned(pid) {
       tSpawn = Date.now();
-      try { tracker.start(pid); } catch { /* observe-only */ }
-      try {
-        id = ident();
-        shInstrument.emit(`[sh-instrument] ${JSON.stringify({ phase: "start", call_id: id.call_id, ...bounds(), cmd_sha12: id.cmd_sha12, argv0_base: id.argv0_base, caller_tag: id.caller_tag, execution_id: id.execution_id })}`);
-      } catch { /* observe-only */ }
+      try { tracker.start(pid); } catch {}
+      try { id = ident(); shInstrument.emit(`[sh-instrument] ${JSON.stringify({ phase: "start", call_id: id.call_id, ...bounds(), cmd_sha12: id.cmd_sha12, argv0_base: id.argv0_base, caller_tag: id.caller_tag, execution_id: id.execution_id })}`); } catch {}
     },
     exited() { tExit = Date.now(); },
     eof() { tEof = Date.now(); },
     done(o) {
       try {
         tracker.stop();
-        const spawnToExit = tSpawn !== null && tExit !== null ? tExit - tSpawn : null;
-        const exitCode = o.result ? o.result.exit_code : null;
-        const s = tracker.survivors();
-        const i = id ?? ident(); // no start line when spawn itself threw
-        const line = {
-          phase: "end",
-          call_id: i.call_id,
-          ...bounds(),
-          spawn_to_exit_ms: spawnToExit,
-          spawn_to_eof_ms: tSpawn !== null && tEof !== null ? tEof - tSpawn : null,
+        const spawnToExit = tSpawn !== null && tExit !== null ? tExit - tSpawn : null, exitCode = o.result ? o.result.exit_code : null, s = tracker.survivors(), i = id ?? ident();
+        shInstrument.emit(`[sh-instrument] ${JSON.stringify({
+          phase: "end", call_id: i.call_id, ...bounds(), spawn_to_exit_ms: spawnToExit, spawn_to_eof_ms: tSpawn !== null && tEof !== null ? tEof - tSpawn : null,
           end_kind: inferEndKind({ aborted: o.aborted, threw: o.threw, signal: o.signal, exitCode, spawnToExitMs: spawnToExit, effectiveTimeoutSec: input.effectiveTimeoutSec }),
-          signal: o.signal ? safeId(o.signal) : null,
-          exit_code: exitCode,
-          stdout_bytes: o.result ? Buffer.byteLength(o.result.stdout) : null,
-          stderr_bytes: o.result ? Buffer.byteLength(o.result.stderr) : null,
-          cmd_sha12: i.cmd_sha12,
-          argv0_base: i.argv0_base,
-          caller_tag: i.caller_tag,
-          execution_id: i.execution_id,
-          survivors_tracked: s.tracked,
-          survivors: s.count,
-          survivor_procs: s.procs,
-          watchdog_left: s.watchdogLeft,
-        };
-        shInstrument.emit(`[sh-instrument] ${JSON.stringify(line)}`);
-      } catch { /* observe-only: never let the instrument reach the caller */ }
+          signal: o.signal ? safeId(o.signal) : null, exit_code: exitCode, stdout_bytes: o.result ? Buffer.byteLength(o.result.stdout) : null, stderr_bytes: o.result ? Buffer.byteLength(o.result.stderr) : null,
+          cmd_sha12: i.cmd_sha12, argv0_base: i.argv0_base, caller_tag: i.caller_tag, execution_id: i.execution_id, survivors_tracked: s.tracked, survivors: s.count, survivor_procs: s.procs, watchdog_left: s.watchdogLeft,
+        })}`);
+      } catch {}
     },
   };
 }
-
-/** Test seam. `open` is the whole instrument; replacing it with () => no-op probe removes all of it. */
-export const shInstrument: { open: (input: ShProbeInput) => ShProbe; emit: (line: string) => void } = {
-  open: openProbe,
-  emit: (line) => console.log(line),
-};
-
-/** sh()'s single entry: never throws, falls back to a no-op probe. */
+export const shInstrument: { open: (input: ShProbeInput) => ShProbe; emit: (line: string) => void } = { open: openProbe, emit: (line) => console.log(line) };
 export function openShProbe(input: ShProbeInput): ShProbe {
   try {
-    const p = shInstrument.open(input);
-    const guard = (f: (...a: any[]) => void) => (...a: any[]) => { try { f(...a); } catch { /* observe-only */ } };
+    const p = shInstrument.open(input), guard = (f: (...a: any[]) => void) => (...a: any[]) => { try { f(...a); } catch {} };
     return { slotAcquired: guard(p.slotAcquired), spawned: guard(p.spawned), exited: guard(p.exited), eof: guard(p.eof), done: guard(p.done) };
   } catch { return NOOP_PROBE; }
 }
-
 export const NOOP_SH_PROBE = NOOP_PROBE;

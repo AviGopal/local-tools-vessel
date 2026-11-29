@@ -24,7 +24,7 @@ const sample = (field: string): unknown => {
   const values: Record<string, unknown> = {
     path: file, content: "x", old_string: "line1", new_string: "LINE1", start_line: 1, end_line: 2, text: "t",
     after_line: 0, pattern: "line", cwd: dir, command: "true", message: "m", repo: "no-such-repo",
-    name: "nothing", module: "./nothing", specifier: "{ nothing }", call_id: "call-sample-1",
+    name: "nothing", module: "./nothing", specifier: "{ nothing }", call_id: "call-sample-1", root: "root-sample-1",
   }
   if (!(field in values)) throw new Error(`no sample for required field ${field}: add one`)
   return values[field]
@@ -67,6 +67,8 @@ describe("declared shape inputs", () => {
     bounded_shell: "runs as an unprivileged user with a time limit (shell containment); not gated by a wanted change",
     code_verify_typecheck: "runs a package's typecheck; no declared field reaches its command (the check above)",
     walk_failure_detect: "writes gap rows as the detector, never files",
+    trace_compile: "compiles credited episode traces into activity_template candidates, never files",
+    posterior_drift_check: "scans walk selections and failures for stagnant cells, never files",
   };
   it("[MUST-FAIL] every declared tool is gated by the seed, read-only, or ungated with a stated reason (a tripwire)", () => {
     const placed = [...GATED, ...READ_ONLY, ...Object.keys(UNGATED)];
@@ -194,6 +196,6 @@ describe("declared shape inputs", () => {
 describe("how each call works in a walk clone behind its copy", () => {
   it("[MUST-FAIL] the four that work in no one clone are not wrapped; every other call is", () => {
     const tools = Object.keys(SHAPE_INPUTS)
-    expect(tools.filter((t) => !wrapsClone(t)).sort()).toEqual(["gap_recheck", "git_worktree", "walk_failure_detect", "walk_trees_reclaim"])
+    expect(tools.filter((t) => !wrapsClone(t)).sort()).toEqual(["gap_recheck", "git_worktree", "posterior_drift_check", "trace_compile", "walk_failure_detect", "walk_trees_reclaim"])
   })
 })

@@ -1,43 +1,4 @@
-// shell-privilege — an agent-issued shell command runs as an unprivileged user.
-//
-// THE HOLE THIS CLOSES. agent-shell-env.ts keeps the fleet's credentials out of the child's
-// env, and the unit makes /etc/substrate inaccessible to this vessel. Neither stops a ROOT
-// child: this vessel runs as root with the env file loaded into its own process, so a shell
-// it spawns as root (near-full capability set, no NoNewPrivileges) can read the parent's
-// /proc/<pid>/environ, which holds the push credential, or undo the mount mask. Git's
-// system-wide credential helper also falls back to that env. So "the walk pushes only through
-// the push resolver, under its preconditions" held only for commands that chose to.
-//
-// THE RULE. When this vessel runs as root, both agent shell spawn sites (sh() and
-// bounded_shell) start the command under setpriv as nobody:nogroup, with no supplementary
-// groups, empty inheritable, ambient and bounding capability sets, and NoNewPrivs, so a
-// setuid binary cannot win root back. Such a child cannot read a root process's environ, the
-// env file, or root-only files. When this vessel does not run as root (a test run as a user),
-// the child already has no more privilege than its parent and argv is unchanged.
-//
-// ROOT NEVER CHOWNS A PATH THE CHILD CAN NAME. Handing a directory to the shell user is a root
-// act on a path, and a path the unprivileged user can replace (with a symlink to /root, the
-// live clone, a /vessels tree) turns that act into giving the user the target. So a directory
-// is handed over only when its PARENT is a root-owned directory nobody else can write (the
-// child cannot rename, remove or replace an entry there), and only with lchown on what lstat
-// shows is a real directory. Each command gets a fresh HOME made by mkdtemp inside such a
-// parent, so nothing a command leaves in its HOME (a .gitconfig, a hook path) reaches the
-// next; the HOME is emptied by the shell user, never by root walking it, then removed. That
-// cleanup runs after the command has answered and is never awaited by it: the vessel's event
-// loop serves every resolver. bun's install cache is the one thing shared between commands
-// (BUN_INSTALL_CACHE_DIR, a directory beside the HOMEs), so a test or install run does not
-// re-fetch and re-delete thousands of files each time; it holds packages, never config, and
-// is written only by the shell user, so what it can affect is what that user already could.
-//
-// WHAT THE CHILD STILL NEEDS:
-//   - a HOME it can write (bun's cache, git's config lookups): the per-command one above;
-//   - git reads in repos root owns (the live clone, /vessels). Git refuses those as "dubious
-//     ownership" for another user, so safe.directory=* is passed on the command scope
-//     (GIT_CONFIG_*, a protected scope git honours for it). It widens nothing: the child can
-//     only do there what its uid may, which is read;
-//   - a writable default cwd for bounded_shell (agentWritableDir; /workspace/tmp is root 0755).
-//
-// FAILS CLOSED. Without setpriv the spawn fails, so the command does not run as root.
+// shell-privilege: drops privileges via setpriv (nobody:nogroup, no caps, NoNewPrivs, isolated per-call HOME) when running as root; fails closed without setpriv.
 import { chmodSync, lchownSync, lstatSync, mkdirSync, mkdtempSync, rmdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 

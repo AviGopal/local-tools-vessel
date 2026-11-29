@@ -1,16 +1,4 @@
-// walk_trees_reclaim: removes the change clones git_worktree made that nothing will use again. Each clone is a whole
-// repository; made per change and never removed, they filled a node's disk.
-//
-// What a clone is for is read from the walk's rows in records (walk-rows.ts), never from a clock:
-//   - in use: a selection whose call started and has neither ended nor failed works the root it belongs to, or that root
-//     is still open (records' episode read lists it): kept;
-//   - landed: a git_land call that ended names it: removed;
-//   - unchanged (nothing modified or untracked, no commit beyond what its origin's copy has): removed once no open root
-//     names it (git_worktree makes a new clone for every call, so none is kept for a later one);
-//   - changed and not landed: kept and reported. What the walk tried there is evidence; deciding to drop it is a later
-//     rule, not this one.
-// Anything this cannot read fails closed: a records read that errors, or answers no list, removes nothing. Only a directory directly under the clones directory (realpath, no symlink) that is
-// a whole clone (its own .git directory) is ever touched.
+// walk_trees_reclaim: removes landed or unchanged unused git_worktree clones under clones lock.
 import { lstatSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
