@@ -32,10 +32,10 @@ export const auditFleetSoundness = (vesselsGitDir: string, repos: string[]): { f
     for (const { rel, txt } of files) {
       const lines = txt.split(/\r?\n/); if (lines.length > 200) continue
       const ah = lines.map((ln) => ln.includes("for (") ? null : /typeof\s+([A-Za-z_$][\w$]*)\s*(?:===|!==)\s*"object"[^\n]*Object\.hasOwn\(\1\b/.exec(ln)).find((m) => m && !txt.includes(`Array.isArray(${m[1]})`))
-      const pd = !ah && /\b(?:const|let)\s+\w+\s*:\s*Record<string,\s*string>\s*=\s*\{\s*\}/.test(txt) && !txt.includes("Object.create(null)")
+      const pd = !ah && /\b(?:const|let)\s+\w+\s*:\s*Record<string,\s*[^\n=]+>\s*=\s*\{\s*\}/.test(txt) && !txt.includes("Object.create(null)")
       const nn = !ah && !pd ? `\n${txt}`.split(/\n(?=(?:export\s+)?(?:const|function|async\s+function)\s)/).filter((b) => b.trimStart().startsWith("export ")).map((b) => !b.includes("Number.isFinite") ? /typeof\s+([A-Za-z_$][\w$]*)(?:\?\.|\.)(\w+)\s*===\s*"number"\s*\?\s*\1(?:\?\.|\.)\2\s*:\s*undefined/.exec(b) : null).find(Boolean) : undefined
       const hit = ah ? { key: "array-hasown", summary: `In src/${rel}, Object.hasOwn(${ah[1]}, ...) guards typeof ${ah[1]} === "object" without !Array.isArray(${ah[1]}), accepting array index/length keys when ${ah[1]} is an array. Guard with !Array.isArray(${ah[1]}) and add a [MUST-FAIL] unit test.` }
-        : pd ? { key: "proto-dict", summary: `In src/${rel}, Record<string, string> accumulator is initialized with {} instead of Object.create(null), leaking Object.prototype keys (e.g. toString/constructor) under "in" lookups. Initialize with Object.create(null) as Record<string, string> and add a [MUST-FAIL] unit test.` }
+        : pd ? { key: "proto-dict", summary: `In src/${rel}, Record<string, ...> accumulator is initialized with {} instead of Object.create(null), leaking Object.prototype keys (e.g. toString/constructor) under "in" lookups. Initialize with Object.create(null) as Record<string, ...> and add a [MUST-FAIL] unit test.` }
         : nn ? { key: "nan-number", summary: `In src/${rel}, exported helper accepts typeof ${nn[1]}.${nn[2]} === "number" without Number.isFinite, propagating NaN/Infinity as a valid numeric ${nn[2]}. Guard with Number.isFinite and add a [MUST-FAIL] unit test.` }
         : undefined
       if (hit) { findings.push({ shape: GAP_SHAPE, gap_id: `soundness:${repo}:${rel}`, status: "open", walkable: true, category: "code_soundness", severity: "medium", repo, rule: hit.key, summary: hit.summary, meta: { sources: [`repos/${repo}/src/${rel}`] } }); break }
