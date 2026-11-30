@@ -323,8 +323,10 @@ describe("A3 trace_compile deterministic sub-chain compiler", () => {
         const rLive = await posteriorDriftCheck({}, { vesselsGitDir: wtDir, walkTreesDir: wtDir, write: async (rowObj) => { wLive.push(rowObj); return true } })
         expect(rLive.graduation_count).toBe(1)
         expect(seenPtrs.find((p) => p.type === "posterior")?.as_of_seq).toBe(500)
-        expect(seenPtrs.find((p) => p.shape === "selection")?.after_seq).toBe(100)
+        expect(seenPtrs.find((p) => p.shape === "selection")?.after_seq).toBe(0)
         expect(seenPtrs.find((p) => p.shape === "failure")?.after_seq).toBe(0)
+        expect(seenPtrs.some((p) => p.shape === "walkTreesReclaim" && p.after_seq === 0)).toBe(true)
+        expect(seenPtrs.some((p) => p.shape === "gitLand" && p.after_seq === 0)).toBe(true)
       } finally {
         globalThis.fetch = realFetch
         if (prevD === undefined) delete process.env.DISCOVERY_ENDPOINT; else process.env.DISCOVERY_ENDPOINT = prevD
@@ -365,6 +367,51 @@ describe("A3 trace_compile deterministic sub-chain compiler", () => {
         }, { walkTreesDir: wtDir, vesselsGitDir: resetV, write: async (rowObj) => { wRecheck.push(rowObj); return true } })
         expect(wRecheck.some((x) => x.gap_id === "soundness:demo-vessel:bad.ts" && x.status === "closed" && x.closed_reason === "counterfactual_gap_recheck_passed")).toBe(true)
         expect(wRecheck.some((x) => x.gap_id === "soundness:demo-vessel:bad.ts" && x.status === "open")).toBe(false)
+
+        // Cut-hop (>16KB) & answer-row walkTreesReclaim + idempotent retrospective operational gapObservation
+        const wCut: Array<Record<string, unknown>> = []
+        await posteriorDriftCheck({
+          rows: [
+            { shape: "gap", id: "g-wt-cut", seq: 10, role: "detector", gap_id: "maintenance:walk-trees:records-vessel", status: "open", category: "operational_maintenance" },
+            { shape: "selection", id: "s-wt-cut", seq: 11, role: "walk", root: "g-wt-cut", a: "run/ephemeral" },
+            { shape: "hop", id: "h-wt-cut", seq: 12, role: "walk", phase: "ended", selection_ref: "s-wt-cut", output: { cut: true, bytes: 37064, start: "{\"shape\":\"walkTreesReclaim\",\"removed\":[\"a\"]" } },
+            { shape: "gap", id: "g-wt-cut-closed", seq: 15, role: "detector", gap_id: "maintenance:walk-trees:records-vessel", status: "closed", closed_reason: "operational_backlog_cleared", category: "operational_maintenance" },
+          ],
+        }, { walkTreesDir: wtDir, write: async (rowObj) => { wCut.push(rowObj); return true } })
+        expect(wCut.filter((x) => x.shape === "gapObservation" && x.operational_verified === true && x.verified_selection_ref === "s-wt-cut" && x.before === "failed" && x.after === "passed").length).toBe(1)
+        const wCutDup: Array<Record<string, unknown>> = []
+        await posteriorDriftCheck({
+          rows: [
+            { shape: "gap", id: "g-wt-cut", seq: 10, role: "detector", gap_id: "maintenance:walk-trees:records-vessel", status: "open", category: "operational_maintenance" },
+            { shape: "selection", id: "s-wt-cut", seq: 11, role: "walk", root: "g-wt-cut", a: "run/ephemeral" },
+            { shape: "walkTreesReclaim", id: "ans-wt-cut", seq: 12, role: "walk", selection_ref: "s-wt-cut", removed: ["a"] },
+            { shape: "gap", id: "g-wt-cut-closed", seq: 15, role: "detector", gap_id: "maintenance:walk-trees:records-vessel", status: "closed", closed_reason: "operational_backlog_cleared", category: "operational_maintenance" },
+            { shape: "gapObservation", id: "obs-wt-cut", seq: 16, role: "detector", gap_id: "maintenance:walk-trees:records-vessel", operational_verified: true, verified_selection_ref: "s-wt-cut", before: "failed", after: "passed", input_refs: ["g-wt-cut", "s-wt-cut"] },
+          ],
+        }, { walkTreesDir: wtDir, write: async (rowObj) => { wCutDup.push(rowObj); return true } })
+        expect(wCutDup.some((x) => x.shape === "gapObservation")).toBe(false)
+
+        // Multi-declarator proto-dict (excluding function parameter defaults) and exported array-object soundness detection
+        const sDir = mkdtempSync(join(tmpdir(), "p32e-snd-"))
+        try {
+          mkdirSync(join(sDir, "r-pd", "src"), { recursive: true })
+          mkdirSync(join(sDir, "r-fn", "src"), { recursive: true })
+          mkdirSync(join(sDir, "r-ao", "src"), { recursive: true })
+          writeFileSync(join(sDir, "r-pd", "src", "sum.ts"), "export const f = () => { const n = 1, out: Record<string, number> = {}; return out }\n")
+          writeFileSync(join(sDir, "r-fn", "src", "ok.ts"), "export function f(a: number, extra: Record<string, unknown> = {}) { return { a, ...extra } }\n")
+          writeFileSync(join(sDir, "r-ao", "src", "arr.ts"), "export function g(p: unknown) { if (typeof p !== \"object\" || p === null) return null; return Object.values(p as Record<string, unknown>) }\n")
+          const wSnd: Array<Record<string, unknown>> = []
+          await posteriorDriftCheck({
+            rows: [
+              { shape: "repository", id: "rp1", seq: 1, role: "owner", repo: "r-pd", branch: "dev", retired: false },
+              { shape: "repository", id: "rp2", seq: 2, role: "owner", repo: "r-fn", branch: "dev", retired: false },
+              { shape: "repository", id: "rp3", seq: 3, role: "owner", repo: "r-ao", branch: "dev", retired: false },
+            ],
+          }, { vesselsGitDir: sDir, walkTreesDir: wtDir, write: async (rowObj) => { wSnd.push(rowObj); return true } })
+          expect(wSnd.some((x) => x.gap_id === "soundness:r-pd:sum.ts" && x.rule === "proto-dict")).toBe(true)
+          expect(wSnd.some((x) => x.gap_id === "soundness:r-fn:ok.ts")).toBe(false)
+          expect(wSnd.some((x) => x.gap_id === "soundness:r-ao:arr.ts" && x.rule === "array-object")).toBe(true)
+        } finally { rmSync(sDir, { recursive: true, force: true }) }
       } finally { rmSync(resetWt, { recursive: true, force: true }); rmSync(resetV, { recursive: true, force: true }) }
     } finally { rmSync(wtDir, { recursive: true, force: true }) }
   })
