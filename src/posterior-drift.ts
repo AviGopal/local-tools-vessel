@@ -107,6 +107,8 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
     })
   }
   const lastLandSeq = obsRows.filter((r) => hopHas(r, "gitLand")).reduce((m, r) => Math.max(m, Number(r.seq ?? 0)), -1)
+  const landSeqByRoot = new Map<string, number>()
+  for (const r of obsRows) if (r.shape === "gitLand") for (const ref of [r.input_refs].flat().map(String)) if (Number(r.seq ?? 0) > (landSeqByRoot.get(ref) ?? -1)) landSeqByRoot.set(ref, Number(r.seq ?? 0))
   const reclaimSels = new Set(obsRows.filter((r) => hopHas(r, "walkTreesReclaim")).map((r) => String(r.selection_ref)))
   const opVerified = new Set(obsRows.filter((r) => r.shape === "gapObservation" && r.role === "detector" && r.operational_verified === true && r.after === "passed").map((r) => `${String(r.gap_id)}|${String([r.input_refs].flat()[0] ?? "")}`))
   const failedSels = new Set(rows.filter(debitedFailure).map((r) => String(r.selection_ref)))
@@ -136,7 +138,7 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
         : gid === "pull-sync-walk-trees-unreclaimed" && wtScan !== undefined && wtScan.total <= 50 ? { ...stripMeta(g), status: "closed", closed_reason: "walk_trees_reclaimed_below_threshold" }
         : (passObs.get(gid) ?? -1) > Number(g.seq ?? 0) ? { ...stripMeta(g), status: "closed", closed_reason: "counterfactual_gap_recheck_passed" }
         : g.category === "code_soundness" && openSoundIds.has(gid) && stalledRoots.has(g.id) ? { ...stripMeta(g), status: "closed", closed_reason: "stalled_episode_reset" }
-        : g.category === "code_soundness" && soundness.scanned.has(String(g.repo ?? "")) && !openSoundIds.has(gid) && (lastLandSeq < 0 || head - lastLandSeq >= 80) ? { ...stripMeta(g), status: "closed", closed_reason: "soundness_check_clean_on_head" } : undefined
+        : g.category === "code_soundness" && soundness.scanned.has(String(g.repo ?? "")) && !openSoundIds.has(gid) && (lastLandSeq < 0 || head - lastLandSeq >= 80) && !((landSeqByRoot.get(g.id) ?? -1) > Number(g.seq ?? 0) && head - (landSeqByRoot.get(g.id) ?? 0) < 600) ? { ...stripMeta(g), status: "closed", closed_reason: "soundness_check_clean_on_head" } : undefined
       if (row && await writeFn(row, WRITER, "detector")) { written++; closed++; if (row.closed_reason === "stalled_episode_reset") latestGap.set(gid, row as unknown as Row) }
     }
     for (const g of [...gaps, ...soundness.findings, ...opFindings, ...gradFindings]) if (latestGap.get(String(g.gap_id))?.status !== "open" && await writeFn(g, WRITER, "detector")) written++

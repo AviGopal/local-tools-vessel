@@ -412,6 +412,52 @@ describe("A3 trace_compile deterministic sub-chain compiler", () => {
           expect(wSnd.some((x) => x.gap_id === "soundness:r-fn:ok.ts")).toBe(false)
           expect(wSnd.some((x) => x.gap_id === "soundness:r-ao:arr.ts" && x.rule === "array-object")).toBe(true)
         } finally { rmSync(sDir, { recursive: true, force: true }) }
+
+        // Canonical gitDiff ordering in compileEpisodeTraces even when a failed git_land emitted gitWorktree after gitDiff
+        const epWithLateWt: TraceRow[] = [
+          { shape: "gap", id: "g-late-wt", seq: 1, role: "detector", gap_id: "soundness:demo:x.ts", status: "open", repo: "demo" },
+          { shape: "gitDiff", id: "gd-late", seq: 2, role: "walk", root: "g-late-wt", cwd: "/walk-trees/demo-late", input_refs: ["g-late-wt"] },
+          { shape: "gitWorktree", id: "wt-late", seq: 3, role: "walk", root: "g-late-wt", cwd: "/walk-trees/demo-late", input_refs: ["g-late-wt"] },
+          { shape: "land_verdict", id: "lv-late", seq: 4, role: "described", root: "g-late-wt", r: 1, input_refs: ["gd-late"] },
+          { shape: "selection", id: "sel-l1", seq: 5, role: "walk", a: "call/git_land", root: "g-late-wt" },
+          { shape: "hop", id: "hs-l1", seq: 6, role: "walk", phase: "started", kind: "call", call_id: "c-l1", selection_ref: "sel-l1", pointer_type: "git_land", args: { cwd: "/walk-trees/demo-late" } },
+          { shape: "hop", id: "he-l1", seq: 7, role: "walk", phase: "ended", kind: "call", call_id: "c-l1", selection_ref: "sel-l1", output: { shape: "gitLand", call_id: "c-l1", head: "a".repeat(40), pushed: true } },
+          { shape: "selection", id: "sel-l2", seq: 8, role: "walk", a: "call/gap_recheck", root: "g-late-wt" },
+          { shape: "hop", id: "hs-l2", seq: 9, role: "walk", phase: "started", kind: "call", call_id: "c-l2", selection_ref: "sel-l2", pointer_type: "gap_recheck", args: { call_id: "c-l1" } },
+          { shape: "hop", id: "he-l2", seq: 10, role: "walk", phase: "ended", kind: "call", call_id: "c-l2", selection_ref: "sel-l2", output: { shape: "gapObservation", before: "failed", after: "passed" } },
+        ]
+        const lateTpls = compileEpisodeTraces(epWithLateWt, "g-late-wt")
+        expect(lateTpls).toEqual([{
+          sig: { in: ["gitDiff", "land_verdict"], out: ["gitLand", "gapObservation"] },
+          calls: [
+            { shape: "git_land", pointer: { cwd: "{{ sig.in[0].cwd }}" } },
+            { shape: "gap_recheck", pointer: { call_id: "{{ calls.0.output.call_id }}" } },
+          ],
+        }])
+
+        // posteriorDriftCheck holds soundness_check_clean_on_head when a gitLand referencing g.id is <600 rows old without passObs
+        mkdirSync(join(resetV, "clean-repo", "src"), { recursive: true })
+        writeFileSync(join(resetV, "clean-repo", "src", "ok.ts"), "export const ok = 1\n")
+        const wHold: Array<Record<string, unknown>> = []
+        await posteriorDriftCheck({
+          rows: [
+            { shape: "repository", id: "repo-h", seq: 1, role: "owner", repo: "clean-repo", branch: "dev", retired: false },
+            { shape: "gap", id: "g-hold", seq: 20, role: "detector", gap_id: "soundness:clean-repo:ok.ts", status: "open", category: "code_soundness", repo: "clean-repo" },
+            { shape: "gitLand", id: "gl-hold", seq: 50, role: "walk", repo: "clean-repo", pushed: true, input_refs: ["g-hold"] },
+            { shape: "selection", id: "s-head", seq: 180, role: "walk", root: "other", a: "run/x" },
+          ],
+        }, { walkTreesDir: wtDir, vesselsGitDir: resetV, write: async (rowObj) => { wHold.push(rowObj); return true } })
+        expect(wHold.some((x) => x.gap_id === "soundness:clean-repo:ok.ts" && x.status === "closed")).toBe(false)
+        const wExpire: Array<Record<string, unknown>> = []
+        await posteriorDriftCheck({
+          rows: [
+            { shape: "repository", id: "repo-h", seq: 1, role: "owner", repo: "clean-repo", branch: "dev", retired: false },
+            { shape: "gap", id: "g-hold", seq: 20, role: "detector", gap_id: "soundness:clean-repo:ok.ts", status: "open", category: "code_soundness", repo: "clean-repo" },
+            { shape: "gitLand", id: "gl-hold", seq: 50, role: "walk", repo: "clean-repo", pushed: true, input_refs: ["g-hold"] },
+            { shape: "selection", id: "s-head", seq: 700, role: "walk", root: "other", a: "run/x" },
+          ],
+        }, { walkTreesDir: wtDir, vesselsGitDir: resetV, write: async (rowObj) => { wExpire.push(rowObj); return true } })
+        expect(wExpire.some((x) => x.gap_id === "soundness:clean-repo:ok.ts" && x.status === "closed" && x.closed_reason === "soundness_check_clean_on_head")).toBe(true)
       } finally { rmSync(resetWt, { recursive: true, force: true }); rmSync(resetV, { recursive: true, force: true }) }
     } finally { rmSync(wtDir, { recursive: true, force: true }) }
   })

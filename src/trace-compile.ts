@@ -8,7 +8,7 @@ const ROOT_GATES = new Set(["outcome", "land_verdict", "world_changed", "gap", "
 const LITERAL_EDIT_TOOLS = new Set(["fs_edit", "fs_write", "code_replace_lines", "code_insert_after_line", "git_commit"])
 const LITERAL_KEYS = new Set(["old_string", "new_string", "content", "text", "message"])
 const STRIP_KEYS = new Set(["type", "writer", "role", "selection_ref", "input_refs"])
-const CTX_SHAPES = new Set(["gitDiff", "gitCommitResult", "gitWorktree", "change_wanted"])
+const CTX_ORDER = ["gitDiff", "gitCommitResult", "gitWorktree", "change_wanted"], CTX_SHAPES = new Set(CTX_ORDER)
 const META_KEYS = new Set(["id", "t", "writer", "role", "shape", "selection_ref"])
 const OUT_FIELDS = ["cwd", "tree", "sha", "commit", "head", "path", "repo", "call_id"]
 
@@ -30,7 +30,7 @@ const precedingContextRows = (pool: TraceRow[], mine: Set<string>, rootRow: Trac
       const out = r.output as Record<string, unknown>; if (typeof out.shape === "string" && CTX_SHAPES.has(out.shape)) found.push({ seq: r.seq, shape: out.shape, row: out })
     }
   }
-  const out = found.sort((a, b) => b.seq - a.seq).map(({ shape, row }) => ({ shape, row }))
+  const out = found.sort((a, b) => CTX_ORDER.indexOf(a.shape) - CTX_ORDER.indexOf(b.shape) || b.seq - a.seq).map(({ shape, row }) => ({ shape, row }))
   if (rootRow && typeof rootRow.shape === "string" && rootRow.shape !== "") out.push({ shape: rootRow.shape, row: rootRow })
   return out
 }
@@ -154,7 +154,7 @@ export const traceCompile = async (pointer: Record<string, unknown>, deps: { wri
         readRows({ shape: "stability", limit: 20 }), readRows({ shape: "credits", where: { target: "activity_template" } }), readRows({ shape: "activity_template" }),
         readRows({ shape: "gap" }), readRows({ shape: "gapObservation", limit: 200 }), readRows({ shape: "hop", where: { phase: "ended" }, limit: 400 }),
         readRows({ shape: "outcome", where: { role: "person" }, limit: 100 }),
-        readRows({ shape: "gitDiff", after_seq: from }), readRows({ shape: "gitCommitResult", after_seq: from }), readRows({ shape: "gitWorktree", after_seq: from }), readRows({ shape: "land_verdict", after_seq: from }),
+        readRows({ shape: "gitDiff", after_seq: from }), readRows({ shape: "gitCommitResult", after_seq: from }), readRows({ shape: "gitWorktree", after_seq: from }), readRows({ shape: "land_verdict", after_seq: from }), readRows({ shape: "gitLand", after_seq: from }),
       ]),
       readRows({ shape: "request", after_seq: from }), readRows({ shape: "selection", after_seq: from }), readRows({ shape: "hop", after_seq: from }), readRows({ shape: "failure", after_seq: from }),
     ])
