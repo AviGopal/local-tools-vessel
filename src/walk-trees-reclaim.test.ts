@@ -305,4 +305,25 @@ describe("walk_trees_reclaim", () => {
     expect(existsSync(closedDirty)).toBe(false);
     expect(existsSync(openDirty)).toBe(true);
   });
+
+  it("[MUST-FAIL] pruneClosed: true removes empty leftover directories while leaving non-empty non-git dirs, gitfiles, and symlinks untouched", async () => {
+    const outside = join(T, "outside-clone-p32d");
+    if (!existsSync(outside)) { g(T, "clone", "-q", SRC, outside); g(outside, "checkout", "-q", "-b", "walk/outside-clone-p32d"); }
+    const emptyDir = join(TREES, "records-vessel-p32d-empty");
+    const nonEmptyDir = join(TREES, "records-vessel-p32d-nonempty");
+    const gitfileDir = join(TREES, "records-vessel-p32d-gitfile");
+    const linkDir = join(TREES, "records-vessel-p32d-link");
+    mkdirSync(emptyDir);
+    mkdirSync(nonEmptyDir);
+    writeFileSync(join(nonEmptyDir, "note.txt"), "keep\n");
+    mkdirSync(gitfileDir);
+    writeFileSync(join(gitfileDir, ".git"), `gitdir: ${join(outside, ".git")}\n`);
+    symlinkSync(outside, linkDir);
+    world([], ["R9"]);
+    const r = await reclaimWalkTrees(env, undefined, 5_000, true);
+    if ("error" in r) throw new Error(r.error);
+    expect(r.removed).toEqual([emptyDir]);
+    expect(existsSync(emptyDir)).toBe(false);
+    expect([nonEmptyDir, gitfileDir, linkDir, outside].map(existsSync)).toEqual([true, true, true, true]);
+  });
 });

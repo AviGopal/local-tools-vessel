@@ -324,11 +324,48 @@ describe("A3 trace_compile deterministic sub-chain compiler", () => {
         expect(rLive.graduation_count).toBe(1)
         expect(seenPtrs.find((p) => p.type === "posterior")?.as_of_seq).toBe(500)
         expect(seenPtrs.find((p) => p.shape === "selection")?.after_seq).toBe(100)
+        expect(seenPtrs.find((p) => p.shape === "failure")?.after_seq).toBe(0)
       } finally {
         globalThis.fetch = realFetch
         if (prevD === undefined) delete process.env.DISCOVERY_ENDPOINT; else process.env.DISCOVERY_ENDPOINT = prevD
         if (prevK === undefined) delete process.env.METABOB_API_KEY; else process.env.METABOB_API_KEY = prevK
       }
+
+      // Stale/stalled operational_maintenance and code_soundness episodes reset cleanly (no gapObservation) and immediately reopen
+      const resetWt = mkdtempSync(join(tmpdir(), "p32d-wt-")), resetV = mkdtempSync(join(tmpdir(), "p32d-v-"))
+      try {
+        for (let i = 0; i < 27; i++) mkdirSync(join(resetWt, `records-vessel-abcd1234-${i.toString(16).padStart(8, "0")}`))
+        mkdirSync(join(resetV, "demo-vessel", "src"), { recursive: true })
+        writeFileSync(join(resetV, "demo-vessel", "src", "bad.ts"), "export const m: Record<string, number> = {}\n")
+        const wReset: Array<Record<string, unknown>> = []
+        const rReset = await posteriorDriftCheck({
+          rows: [
+            { shape: "repository", id: "repo-r", seq: 1, role: "owner", repo: "demo-vessel", branch: "dev", retired: false },
+            { shape: "gap", id: "g-op-old", seq: 10, role: "detector", gap_id: "maintenance:walk-trees:records-vessel", status: "open", category: "operational_maintenance" },
+            { shape: "gap", id: "g-snd-old", seq: 20, role: "detector", gap_id: "soundness:demo-vessel:bad.ts", status: "open", category: "code_soundness", repo: "demo-vessel" },
+            { shape: "failure", id: "f-stall", seq: 50, role: "walk", ends: "stall", root: "g-snd-old" },
+            { shape: "selection", id: "s-head", seq: 700, role: "walk", root: "other" },
+          ],
+        }, { walkTreesDir: resetWt, vesselsGitDir: resetV, write: async (rowObj) => { wReset.push(rowObj); return true } })
+        expect(rReset.closed).toBe(2)
+        expect(wReset.some((x) => x.shape === "gapObservation")).toBe(false)
+        expect(wReset.some((x) => x.gap_id === "maintenance:walk-trees:records-vessel" && x.status === "closed" && x.closed_reason === "operational_episode_reset")).toBe(true)
+        expect(wReset.some((x) => x.gap_id === "maintenance:walk-trees:records-vessel" && x.status === "open")).toBe(true)
+        expect(wReset.some((x) => x.gap_id === "soundness:demo-vessel:bad.ts" && x.status === "closed" && x.closed_reason === "stalled_episode_reset")).toBe(true)
+        expect(wReset.some((x) => x.gap_id === "soundness:demo-vessel:bad.ts" && x.status === "open")).toBe(true)
+
+        // Closing via counterfactual_gap_recheck_passed while bad.ts is pre-pull-sync on disk must NOT re-open in the same pass
+        const wRecheck: Array<Record<string, unknown>> = []
+        await posteriorDriftCheck({
+          rows: [
+            { shape: "repository", id: "repo-r2", seq: 1, role: "owner", repo: "demo-vessel", branch: "dev", retired: false },
+            { shape: "gap", id: "g-snd-rc", seq: 20, role: "detector", gap_id: "soundness:demo-vessel:bad.ts", status: "open", category: "code_soundness", repo: "demo-vessel" },
+            { shape: "gapObservation", id: "obs-rc", seq: 40, role: "walk", gap_id: "soundness:demo-vessel:bad.ts", before: "failed", after: "passed", on_branch: true, range_is_walks: true, check_files_untouched: true },
+          ],
+        }, { walkTreesDir: wtDir, vesselsGitDir: resetV, write: async (rowObj) => { wRecheck.push(rowObj); return true } })
+        expect(wRecheck.some((x) => x.gap_id === "soundness:demo-vessel:bad.ts" && x.status === "closed" && x.closed_reason === "counterfactual_gap_recheck_passed")).toBe(true)
+        expect(wRecheck.some((x) => x.gap_id === "soundness:demo-vessel:bad.ts" && x.status === "open")).toBe(false)
+      } finally { rmSync(resetWt, { recursive: true, force: true }); rmSync(resetV, { recursive: true, force: true }) }
     } finally { rmSync(wtDir, { recursive: true, force: true }) }
   })
 })

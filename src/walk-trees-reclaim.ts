@@ -7,20 +7,12 @@ import { git } from "./git-commit.js";
 import { walkTreesDir } from "./tool-roots.js";
 import { readRows, type Row, walkCalls } from "./walk-rows.js";
 
-// What it did with each clone it looked at, so the answer (and the walk's hop row of it) says why each went or stayed.
 export type Decision = { cwd: string; did: "removed" | "kept" | "reported"; why: string };
 export type Reclaimed =
   | { shape: "walkTreesReclaim"; removed: string[]; reported: Array<{ cwd: string; why: string }>; kept: number; decisions: Decision[]; more: boolean; busy?: true }
   | { error: string };
-
 type Env = Record<string, string | undefined>;
-
-// One reclaim at a time: a call that finds one running answers at once that it is busy, rather than queueing a whole
-// second pass behind it (a caller that gave up on the first would otherwise stack them).
 let running = false;
-
-/** budgetMs: how long it may decide and remove before answering with what it has done (more: true when clones remain
- *  unexamined), so the answer always comes back to the caller within its wait. */
 export const reclaimWalkTrees = async (env: Env = process.env, remove: (p: string) => unknown = (p) => rmSync(p, { recursive: true }), budgetMs = 5_000, pruneClosed = false): Promise<Reclaimed> => {
   if (running) return { shape: "walkTreesReclaim", removed: [], reported: [], kept: 0, decisions: [], more: true, busy: true };
   running = true;
@@ -75,9 +67,9 @@ async function reclaim(env: Env, remove: (p: string) => unknown, budgetMs: numbe
     if (Date.now() - started > budgetMs) { more = true; break; }
     const cwd = join(base, name);
     try {
-      if (!lstatSync(cwd).isDirectory()) continue; // a symlink or a file is never a clone of ours
-      if (realpathSync(cwd) !== cwd || !cwd.startsWith(base + sep)) continue;
-      if (!lstatSync(join(cwd, ".git")).isDirectory()) continue; // a gitfile points elsewhere: not a whole clone
+      if (!lstatSync(cwd).isDirectory() || realpathSync(cwd) !== cwd || !cwd.startsWith(base + sep)) continue;
+      if (pruneClosed && !making && readdirSync(cwd).length === 0) { await remove(cwd); decide(cwd, "removed", "empty leftover directory pruned"); continue; }
+      if (!lstatSync(join(cwd, ".git")).isDirectory()) continue;
     } catch { continue; }
     const status = await out(cwd, ["status", "--porcelain", "--untracked-files=all"]);
     const ahead = await out(cwd, ["rev-list", "HEAD", "--not", "--remotes"]);
