@@ -1,5 +1,5 @@
 // shell-privilege: drops privileges via setpriv (nobody:nogroup, no caps, NoNewPrivs, isolated per-call HOME) when running as root; fails closed without setpriv.
-import { chmodSync, lchownSync, lstatSync, mkdirSync, mkdtempSync, rmdirSync, writeFileSync } from "node:fs";
+import { chmodSync, lchownSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 /** nobody:nogroup, the account the image already carries. */
@@ -11,7 +11,12 @@ export const SETPRIV_ARGS: readonly string[] = [
   "--inh-caps=-all", "--bounding-set=-all", "--no-new-privs",
 ];
 
-export const runningAsRoot = (): boolean => process.getuid?.() === 0;
+export function uidMapped(uid: number, mapText?: string): boolean {
+  let text = mapText; if (text === undefined) { try { text = readFileSync("/proc/self/uid_map", "utf8"); } catch { return true; } }
+  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean)
+  return lines.length === 0 || lines.some((l) => { const [i, , c] = l.split(/\s+/).map(Number); return Number.isFinite(i) && Number.isFinite(c) && uid >= i && uid < i + c; });
+}
+export const runningAsRoot = (): boolean => process.getuid?.() === 0 && uidMapped(AGENT_SHELL_UID);
 
 /** A real directory (not a symlink) owned by root that only root can write. */
 function rootOnly(dir: string): boolean {

@@ -6,7 +6,7 @@ import { AGENT_SHELL_UID, agentShellSpawn, agentWritableDir, runningAsRoot } fro
 import { runBounded } from "./bounded-run.js";
 import { baseHeld, baseRun, installIdentity } from "./base-cache.js";
 import { addedErrors } from "./typecheck-base.js";
-import { type Made, madeClone, type Query, readRows, type Row } from "./walk-rows.js";
+import { type Made, madeClone, type Query, readRows, type Row, writeRecord } from "./walk-rows.js";
 import { containmentZones } from "./write-containment.js";
 import { suiteBoundOf } from "./suite-bound.js";
 
@@ -14,10 +14,11 @@ type Run = { stdout: string; stderr: string; exit_code: number };
 export type Deps = {
   find: (cwd: string) => Promise<Made | { error: string }>;
   rows: (q: Query) => Promise<Row[] | { error: string }>;
+  write?: typeof writeRecord;
   /** Transports origin may be fetched over; https only, except in a test with a local origin. */
   transports: string[];
 };
-const DEFAULTS: Deps = { find: madeClone, rows: readRows, transports: ["https"] };
+const DEFAULTS: Deps = { find: madeClone, rows: readRows, write: writeRecord, transports: ["https"] };
 
 const STEP_MS = 300_000;
 
@@ -179,7 +180,22 @@ async function approved(d: Deps, made: Made, tree: string): Promise<{ id: string
   const counts = mine.filter((v) => v.role === "person" && String(v.tree) === tree && (Number(v.r) === 0 || (Number(v.r) === 1 && shown(v))));
   const latest = counts.map((v, i) => ({ v, i })).sort((a, b) => (Number(a.v.seq ?? 0) - Number(b.v.seq ?? 0)) || a.i - b.i).at(-1)?.v;
   if (latest !== undefined && Number(latest.r) === 0) return { error: "a person judged this tree r 0: it does not land unless a person marks it right again; a changed version needs its own verdict" };
-  if (latest !== undefined && Number(latest.r) === 1) return { id: latest.id, by: String(latest.writer ?? "") };
+  if (latest !== undefined && Number(latest.r) === 1) {
+    const citedDiff = diffs.find((x) => x.role === "walk" && x.repo === made.repo && x.truncated !== true && [latest.input_refs].flat().map(String).includes(x.id));
+    if (citedDiff !== undefined) {
+      const tc = citedDiff.typecheck as { passed?: unknown } | undefined;
+      const su = citedDiff.suite as { passed?: unknown; regressed?: unknown; why?: unknown } | undefined;
+      const ck = citedDiff.check as { passed?: unknown } | undefined;
+      const failWhy = (tc?.passed !== true) ? "typecheck did not pass on this tree"
+        : (su?.passed !== true) ? suiteRefusal(su)
+        : (ck !== undefined && ck.passed !== true) ? "gap check did not pass on this tree" : undefined;
+      if (failWhy !== undefined) {
+        try { await (d.write ?? writeRecord)({ shape: "interventionRefused", verdict_ref: latest.id, tree, repo: made.repo, why: failWhy, input_refs: [latest.id, citedDiff.id] }, "local-tools-vessel", "walk"); } catch {}
+        return { error: `a person's r 1 does not override failed verification: ${failWhy}` };
+      }
+    }
+    return { id: latest.id, by: String(latest.writer ?? "") };
+  }
   const graderNo = Math.max(-1, ...mine.filter((v) => v.role === "described" && Number(v.r) === 0).map((v) => Number(v.seq ?? 0)));
   let suiteWhy: string | undefined;
   for (const v of mine.filter((x) => x.role === "described" && Number(x.r) === 1 && Number(x.seq ?? 0) > graderNo)) {
