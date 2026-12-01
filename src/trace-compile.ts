@@ -3,7 +3,7 @@ import { readRows, resolveRecords, writeRecord } from "./walk-rows"
 export type TraceRow = Record<string, unknown> & { shape: string; id: string; seq: number }
 export type CompiledTemplate = { sig: { in: string[]; out: string[] }; calls: Array<{ shape: string; pointer: Record<string, unknown> }> }
 const ROOT_GATES = new Set(["outcome", "world_changed", "gap", "request_acts"]), BOOKKEEPING = new Set(["selection", "hop", "failure", "request", "activity_template", "outcome"])
-const STRIP_KEYS = new Set(["type", "writer", "role", "selection_ref", "input_refs"]), META_KEYS = new Set(["id", "t", "writer", "role", "shape", "selection_ref", "seq", "root", "pool_refs", "input_refs"])
+const STRIP_KEYS = new Set(["type", "writer", "role", "selection_ref", "input_refs", "vessel_id", "target_vessel_id"]), META_KEYS = new Set(["id", "t", "writer", "role", "shape", "selection_ref", "seq", "root", "pool_refs", "input_refs"])
 const hasScratchPath = (v: unknown): boolean => { const s = JSON.stringify(v); return s.includes("/walk-trees/") || s.includes("/tmp/") }
 const hasUnboundLiteral = (v: unknown): boolean => typeof v === "string" ? (v.length > 0 && !v.includes("{{")) : Array.isArray(v) ? v.some(hasUnboundLiteral) : typeof v === "object" && v !== null ? Object.values(v as Record<string, unknown>).some(hasUnboundLiteral) : false
 const isOneOffLiteralStep = (_shape: string, ptr: Record<string, unknown>): boolean => hasScratchPath(ptr) || hasUnboundLiteral(ptr)
@@ -31,7 +31,7 @@ export const compileEpisodeTraces = (pool: TraceRow[], rootId: string): Compiled
   const starts = pool.filter((r) => r.shape === "hop" && r.role === "walk" && r.phase === "started" && (r.kind === "call" || r.kind === "run") && String(r.pointer_type ?? "") !== "activity_template" && mine.has(String(r.selection_ref))).filter((h) => !failedCalls.has(String(h.call_id)) && endedByCall.has(String(h.call_id))).sort((a, b) => a.seq - b.seq)
   if (starts.length < 2) return []
   const argsOf = (h: TraceRow): Record<string, unknown> => {
-    if (typeof h.args === "object" && h.args !== null && !Array.isArray(h.args)) return h.args as Record<string, unknown>
+    if (typeof h.args === "object" && h.args !== null && !Array.isArray(h.args)) return Object.fromEntries(Object.entries(h.args as Record<string, unknown>).filter(([k]) => !STRIP_KEYS.has(k)))
     const sel = byId.get(String(h.selection_ref)), req = sel && typeof sel.from === "string" ? byId.get(sel.from) : undefined, ptr = req?.pointer
     if (typeof ptr === "object" && ptr !== null && !Array.isArray(ptr)) return Object.fromEntries(Object.entries(ptr as Record<string, unknown>).filter(([k]) => !STRIP_KEYS.has(k)))
     const fid = (sel?.frontier as { id?: unknown } | undefined)?.id, fRow = typeof fid === "string" ? byId.get(fid) : undefined
@@ -102,13 +102,15 @@ export const traceCompile = async (pointer: Record<string, unknown>, deps: { wri
   if (pool === undefined) {
     const headRes = await resolveRecords({ head: true }); if ("error" in headRes) return { shape: "traceCompileResult", ok: false, error: headRes.error, templates: [], written: 0 }
     const hb = (headRes.body as { content?: { at_seq?: unknown }; at_seq?: unknown } | undefined), at = Number(hb?.content?.at_seq ?? hb?.at_seq ?? 0), from = Math.max(0, at - (rootId ? 500 : 4000))
-    const batches = await Promise.all([...(rootId ? [readRows({ ids: [rootId] }), readRows({ refs_to: rootId })] : [readRows({ shape: "stability", limit: 20 }), readRows({ shape: "credits", where: { target: "activity_template" } }), readRows({ shape: "activity_template" }), readRows({ shape: "requires" }), readRows({ shape: "gap" }), readRows({ shape: "gapObservation", limit: 200 }), readRows({ shape: "hop", where: { phase: "ended" }, limit: 400 }), readRows({ shape: "outcome", limit: 100 })]), readRows({ shape: "request", after_seq: from }), readRows({ shape: "selection", after_seq: from }), readRows({ shape: "hop", after_seq: from }), readRows({ shape: "failure", after_seq: from })])
+    const batches = await Promise.all([...(rootId ? [readRows({ ids: [rootId] }), readRows({ refs_to: rootId })] : [readRows({ shape: "stability", limit: 20 }), readRows({ shape: "credits", where: { target: "activity_template" } }), readRows({ shape: "activity_template" }), readRows({ shape: "requires" }), readRows({ shape: "gap" }), readRows({ shape: "gapObservation", limit: 200 }), readRows({ shape: "hop", where: { phase: "ended" }, limit: 400 }), readRows({ shape: "outcome", limit: 100 }), readRows({ where: { role: "detector" }, has: "r", after_seq: from })]), readRows({ shape: "request", after_seq: from }), readRows({ shape: "selection", after_seq: from }), readRows({ shape: "hop", after_seq: from }), readRows({ shape: "failure", after_seq: from })])
     const err = batches.find((b) => !Array.isArray(b)) as { error: string } | undefined; if (err) return { shape: "traceCompileResult", ok: false, error: err.error, templates: [], written: 0 }
     const rowsMap = new Map((batches as unknown as TraceRow[][]).flat().map((r) => [r.id, r]))
     const addBatch = (bs: unknown[]): string[] => { const sels: string[] = []; for (const b of bs) if (Array.isArray(b)) for (const r of b as TraceRow[]) { rowsMap.set(r.id, r); if (r.shape === "selection") sels.push(r.id) }; return sels }
     if (!rootId) {
       const judgedIds = [...new Set([...rowsMap.values()].filter((r) => r.shape === "outcome" && Number(r.r) === 1).flatMap((r) => [r.input_refs].flat().map(String)).filter((id) => !rowsMap.has(id)))]
       if (judgedIds.length > 0) { const jRows = await readRows({ ids: judgedIds }); addBatch([jRows]); const askIds = [...new Set((Array.isArray(jRows) ? jRows : []).flatMap((r) => [r.input_refs].flat().map(String)).filter((id) => !rowsMap.has(id)))]; if (askIds.length > 0) addBatch([await readRows({ ids: askIds })]) }
+      const detRefIds = [...new Set([...rowsMap.values()].filter((r) => r.role === "detector" && r.shape !== "outcome" && Number(r.r) === 1).flatMap((r) => [r.input_refs].flat().map(String)).filter((id) => !rowsMap.has(id)))]
+      if (detRefIds.length > 0) addBatch([await readRows({ ids: detRefIds })])
       const selByRoot = new Set([...rowsMap.values()].filter((r) => r.shape === "selection" && typeof r.root === "string").map((r) => String(r.root))), missingRoots = [...closedEpisodes([...rowsMap.values()]).keys()].filter((rId) => !selByRoot.has(rId)).slice(0, 20)
       if (missingRoots.length > 0) { const extraSelIds = addBatch(await Promise.all(missingRoots.flatMap((rId) => [readRows({ refs_to: rId }), readRows({ shape: "selection", where: { root: rId } })]))); if (extraSelIds.length > 0) addBatch(await Promise.all(extraSelIds.slice(0, 40).map((sid) => readRows({ shape: "hop", where: { selection_ref: sid } })))) }
     }

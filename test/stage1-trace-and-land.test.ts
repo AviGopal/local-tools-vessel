@@ -10,8 +10,8 @@ describe("Stage 1 local-tools-vessel: vocabulary-free trace_compile & uidMapped"
       const sel1 = `sel_${n}_1`, sel2 = `sel_${n}_2`, c1 = `c_${n}_1`, c2 = `c_${n}_2`;
       return [
         { shape: "z_alpha_ask", id: rootId, seq: baseSeq + 1, role: "detector", writer: "sensor", z_token: `tok_${n}`, z_dir: `/opt/work_${n}` },
-        { shape: "selection", id: sel1, seq: baseSeq + 2, role: "walk", writer: "walk", root: rootId, a: "call/z_fetch" },
-        { shape: "hop", id: `hs1_${n}`, seq: baseSeq + 3, role: "walk", writer: "walk", phase: "started", kind: "call", call_id: c1, selection_ref: sel1, pointer_type: "z_fetch", args: { z_token: `tok_${n}`, path: `/opt/work_${n}/data.json` } },
+        { shape: "selection", id: sel1, seq: baseSeq + 2, role: "walk", writer: "walk", root: rootId, a: "call/z_fetch@spoke-good-1" },
+        { shape: "hop", id: `hs1_${n}`, seq: baseSeq + 3, role: "walk", writer: "walk", phase: "started", kind: "call", call_id: c1, selection_ref: sel1, pointer_type: "z_fetch", args: { z_token: `tok_${n}`, path: `/opt/work_${n}/data.json`, vessel_id: "spoke-good-1" } },
         { shape: "hop", id: `he1_${n}`, seq: baseSeq + 4, role: "walk", writer: "walk", phase: "ended", kind: "call", call_id: c1, selection_ref: sel1, output: { shape: "z_fetched", z_handle: `hdl_${n}` } },
         { shape: "selection", id: sel2, seq: baseSeq + 5, role: "walk", writer: "walk", root: rootId, a: "call/z_apply" },
         { shape: "hop", id: `hs2_${n}`, seq: baseSeq + 6, role: "walk", writer: "walk", phase: "started", kind: "call", call_id: c2, selection_ref: sel2, pointer_type: "z_apply", args: { z_handle: `hdl_${n}`, z_token: `tok_${n}` } },
@@ -32,6 +32,7 @@ describe("Stage 1 local-tools-vessel: vocabulary-free trace_compile & uidMapped"
       { shape: "z_fetch", pointer: { z_token: "{{ sig.in[0].z_token }}", path: "{{ sig.in[0].z_dir }}/data.json" } },
       { shape: "z_apply", pointer: { z_handle: "{{ calls.0.output.z_handle }}", z_token: "{{ sig.in[0].z_token }}" } },
     ]);
+    expect(single[0]!.calls[0]!.pointer.vessel_id).toBeUndefined();
 
     const writtenRows: Array<Record<string, unknown>> = [];
     const res = await traceCompile({ rows, selection_ref: "sel_compile" }, {
@@ -49,11 +50,12 @@ describe("Stage 1 local-tools-vessel: vocabulary-free trace_compile & uidMapped"
   });
 
   test("[MUST-FAIL] git-land refuses person r=1 on red typecheck/suite diff and writes interventionRefused", async () => {
-    const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+    const { chmodSync, mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
     const { tmpdir } = await import("node:os");
     const { join } = await import("node:path");
     const { landClone } = await import("../src/git-land");
     const dir = mkdtempSync(join(tmpdir(), "stage1-land-"));
+    chmodSync(dir, 0o755);
     const prevZones = process.env.SUPER_REPO_DIR, prevGate = process.env.PULLSYNC_GATE_PUBLIC_DIR;
     try {
       const origin = join(dir, "origin.git"), clone = join(dir, "clone"), sup = join(dir, "super"), gatePub = join(dir, "gate-public");
@@ -66,6 +68,7 @@ describe("Stage 1 local-tools-vessel: vocabulary-free trace_compile & uidMapped"
       const base = sh(["git", "rev-parse", "HEAD"], clone);
       writeFileSync(join(clone, "a.ts"), "export const x = 2;\n");
       sh(["git", "add", "."], clone); sh(["git", "commit", "-m", "edit"], clone);
+      if (process.getuid?.() === 0) sh(["chown", "-R", "65534:65534", clone], dir);
       const tree = sh(["git", "rev-parse", "HEAD^{tree}"], clone);
       sh(["git", "init", sup], dir);
       sh(["git", "config", "user.email", "t@t"], sup); sh(["git", "config", "user.name", "t"], sup);
