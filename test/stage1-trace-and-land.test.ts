@@ -68,8 +68,8 @@ describe("Stage 1 local-tools-vessel: vocabulary-free trace_compile & uidMapped"
       const base = sh(["git", "rev-parse", "HEAD"], clone);
       writeFileSync(join(clone, "a.ts"), "export const x = 2;\n");
       sh(["git", "add", "."], clone); sh(["git", "commit", "-m", "edit"], clone);
-      if (process.getuid?.() === 0) sh(["chown", "-R", "65534:65534", clone], dir);
       const tree = sh(["git", "rev-parse", "HEAD^{tree}"], clone);
+      if (process.getuid?.() === 0) sh(["chown", "-R", "65534:65534", clone], dir);
       sh(["git", "init", sup], dir);
       sh(["git", "config", "user.email", "t@t"], sup); sh(["git", "config", "user.name", "t"], sup);
       sh(["mkdir", "-p", join(sup, "scripts/git-hooks"), join(sup, "scripts/substrate"), gatePub], sup);
