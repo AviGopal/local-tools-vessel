@@ -19,7 +19,7 @@ import { containmentZones, type Env } from "./write-containment.js";
 export function cloneOf(pointer: unknown, env: Env): { dir: string; repo: string } | null {
   const configured = normalize(walkTreesDir(env));
   const trees = realLocation(configured);
-  if (trees === null || typeof pointer !== "object" || pointer === null) return null;
+  if (trees === null || typeof pointer !== "object" || pointer === null || Array.isArray(pointer)) return null;
   for (const raw of Object.values(pointer as Record<string, unknown>)) {
     if (typeof raw !== "string" || !isAbsolute(raw)) continue;
     const v = realLocation(raw);

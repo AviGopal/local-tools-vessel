@@ -31,6 +31,10 @@ describe("clone freshness", () => {
     expect(cloneOf({ path: "src/a.ts" }, env)).toBeNull();
   });
 
+  it("[MUST-FAIL] array pointer is rejected", () => {
+    expect(cloneOf([join(clone, "src", "a.ts")], env)).toBeNull();
+  });
+
   it("[MUST-FAIL] a path names the clone it resolves into: `..` out of a clone names none, and one into another clone names that one", () => {
     const other = join(T, "trees", "demo-vessel-mwabc123-9f9f9f9f");
     expect(cloneOf({ path: `${clone}/../../outside.txt` }, env)).toBeNull();
