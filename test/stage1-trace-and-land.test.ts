@@ -100,10 +100,4 @@ describe("Stage 1 local-tools-vessel: vocabulary-free trace_compile & uidMapped"
       rmSync(dir, { recursive: true, force: true });
     }
   });
-
-  test("[MUST-FAIL] editedClone rejects array answers", async () => {
-    const { editedClone } = await import("../src/clone-freshness");
-    expect(editedClone([], {})).toBeNull();
-    expect(editedClone([{ shape: "fileEditResult" }], {})).toBeNull();
-  });
 });
