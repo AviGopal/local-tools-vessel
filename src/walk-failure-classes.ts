@@ -5,7 +5,7 @@ export const STALL = "stall"
 export const UNUSED = "unused"
 export const useOf = (s: Row): unknown => (s.use as { r?: unknown } | undefined)?.r
 export type ClassKey = string
-export type Klass = { key: ClassKey; tool: string; class?: string; kind?: string; refused?: string; blames?: string; waits_for?: string;
+export type Klass = { key: ClassKey; tool: string; class?: string; kind?: string; refused?: string; blames?: string; waits_for?: string; vessel_id?: string; unserved?: string;
   status_band: string; signature: string; example: string; failures: string[]; roots: string[]; first_seq: number; last_seq: number; infra: boolean }
 const blamesOf = (f: Row): string => typeof f.blames === "string" ? f.blames : "unstamped"
 const band = (s: unknown): string => typeof s === "number" ? (s >= 500 ? "5xx" : s >= 400 ? "4xx" : s === 200 ? "200" : String(s)) : "none"
@@ -65,14 +65,13 @@ export const classesOf = (pool: Row[], ownRoots: Map<ClassKey, ReadonlySet<strin
       : [tool, s("kind"), s("refused"), s("blames"), s("waits_for"), band(f.status), signature])).digest("hex").slice(0, 24)
     const root = typeof sel?.root === "string" && sel.root !== "" ? sel.root : `move:${String(sel?.a ?? tool)}`
     if (ownRoots.get(key)?.has(root) === true) continue
-    const unserved200 = f.status === 200 && f.waits_for === undefined && typeof f.unserved === "string" && f.unserved !== ""
-    const k = out.get(key) ?? { key, tool, ...(named !== undefined ? { class: named } : {}), kind: s("kind"), refused: s("refused"), blames: s("blames"), waits_for: s("waits_for"), status_band: band(f.status),
+    const unserved = typeof f.unserved === "string" && f.unserved !== "" ? f.unserved : undefined, vessel = typeof sel?.vessel_id === "string" && sel.vessel_id !== "" ? sel.vessel_id : undefined
+    const unserved200 = f.status === 200 && f.waits_for === undefined && unserved !== undefined
+    const k = out.get(key) ?? { key, tool, ...(named !== undefined ? { class: named } : {}), ...(vessel !== undefined ? { vessel_id: vessel } : {}), ...(unserved !== undefined ? { unserved } : {}), kind: s("kind"), refused: s("refused"), blames: s("blames"), waits_for: s("waits_for"), status_band: band(f.status),
       signature, example, failures: [], roots: [], first_seq: f.seq, last_seq: f.seq, infra: blamesOf(f) === "callee" && !unserved200 }
-    k.failures.push(f.id)
-    if (root !== "" && !k.roots.includes(root)) k.roots.push(root)
-    k.last_seq = f.seq
-    k.example = example
-    out.set(key, k)
+    if (k.vessel_id === undefined && vessel !== undefined) k.vessel_id = vessel
+    if (k.unserved === undefined && unserved !== undefined) k.unserved = unserved
+    k.failures.push(f.id); if (root !== "" && !k.roots.includes(root)) k.roots.push(root); k.last_seq = f.seq; k.example = example; out.set(key, k)
   }
   for (const s of pool.filter((r) => r.shape === "selection" && r.seq > unusedAfter && useOf(r) === 0).sort((a, b) => a.seq - b.seq)) {
     const tool = String(s.a ?? "unknown")

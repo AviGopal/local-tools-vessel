@@ -398,4 +398,21 @@ describe("Wave 9C — D2.1 walkable 200 unserved & D2.2 quiet_rows deferral duri
     expect(closed.classes.find((c) => c.gap_id === gOpen.gap_id)?.action).toBe("closed");
     expect(gapRows().at(-1)?.status).toBe("closed");
   });
+
+  it("[MUST-FAIL] preserves callee vessel_id and unserved capability on opened walk_failure gap rows", async () => {
+    rule({ min_count: 2, min_roots: 2 });
+    for (const root of ["r1", "r2"]) {
+      const selId = `sel-v-${++head}`, callId = `call-v-${head}`;
+      rows.push({ id: selId, seq: head, shape: "selection", role: "walk", root, a: "call/sample_tool", vessel_id: "sample-vessel" });
+      rows.push({ id: `hop-v-${++head}`, seq: head, shape: "hop", role: "walk", phase: "started", kind: "call", call_id: callId, selection_ref: selId, pointer_type: "sample_tool", args: {} });
+      rows.push({ id: `fail-v-${++head}`, seq: head, shape: "failure", role: "walk", call_id: callId, selection_ref: selId, status: 200, blames: "callee", unserved: "sample_cap", body: "sample-vessel does not yet serve sample_cap" });
+    }
+    const r = await report();
+    const g = gapRows().find((x) => x.tool === "sample_tool");
+    expect(r.classes.find((c) => c.tool === "sample_tool")?.action).toBe("opened");
+    expect(g?.walkable).toBe(true);
+    expect(g?.blames).toBe("callee");
+    expect(g?.vessel_id).toBe("sample-vessel");
+    expect(g?.unserved).toBe("sample_cap");
+  });
 });

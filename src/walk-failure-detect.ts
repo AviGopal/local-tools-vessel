@@ -103,11 +103,11 @@ export const detect = async (): Promise<Report> => {
     const filed: Filed = { gap_id, class: k.key, tool: k.tool, count: k.failures.length, roots: k.roots.length, walkable: !k.infra, action: "below" };
     if (!due && (prev === undefined || prev.status !== "open")) { out.push(filed); continue; }
     const reopened = Number(prev?.reopened ?? 0) + (prev !== undefined && prev.status !== "open" ? 1 : 0);
-    const row = { gap_id, status: "open", category: "walk_failure", walkable: !k.infra, tool: k.tool, ...(k.class !== undefined ? { class: k.class } : {}), kind: k.kind, refused: k.refused,
+    const row = { gap_id, status: "open", category: "walk_failure", walkable: !k.infra, tool: k.tool, ...(k.class !== undefined ? { class: k.class } : {}), ...(k.vessel_id !== undefined ? { vessel_id: k.vessel_id } : {}), ...(k.unserved !== undefined ? { unserved: k.unserved } : {}), kind: k.kind, refused: k.refused,
       blames: k.blames, waits_for: k.waits_for, status_band: k.status_band, signature: k.signature.slice(0, 500), example: k.example,
       count: k.failures.length, root_count: k.roots.length, roots: k.roots.slice(-EVIDENCE), evidence: k.failures.slice(-EVIDENCE),
       first_seq: k.first_seq, last_seq: k.last_seq, reopened, window_rows: rule.window_rows, head: at }
-    const same = prev !== undefined && prev.status === "open" && prev.count === row.count && prev.root_count === row.root_count && prev.walkable === row.walkable && prev.class === row.class;
+    const same = prev !== undefined && prev.status === "open" && prev.count === row.count && prev.root_count === row.root_count && prev.walkable === row.walkable && prev.class === row.class && prev.vessel_id === row.vessel_id && prev.unserved === row.unserved;
     filed.action = same ? "unchanged" : prev === undefined ? "opened" : prev.status !== "open" ? "reopened" : "updated";
     if (!same) await put(row);
     out.push(filed);
