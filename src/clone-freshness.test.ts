@@ -3,7 +3,7 @@ import { afterAll, describe, expect, it } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { behind, cloneOf } from "./clone-freshness";
+import { behind, cloneOf, editedClone } from "./clone-freshness";
 
 const T = mkdtempSync(join(tmpdir(), "clone-fresh-test-"));
 chmodSync(T, 0o755);
@@ -35,10 +35,9 @@ describe("clone freshness", () => {
     expect(cloneOf([join(clone, "src", "a.ts")], env)).toBeNull();
   });
 
-  it("[MUST-FAIL] editedClone rejects array answers", async () => {
-    const { editedClone } = await import("./clone-freshness");
-    expect(editedClone([], env)).toBeNull();
-    expect(editedClone([{ shape: "fileEditResult" }], env)).toBeNull();
+  it("[MUST-FAIL] editedClone rejects array answers", () => {
+    const arr = Object.assign([], { shape: "fileEditResult", path: join(clone, "a.ts") });
+    expect(editedClone(arr, env)).toBeNull();
   });
 
   it("[MUST-FAIL] a path names the clone it resolves into: `..` out of a clone names none, and one into another clone names that one", () => {
