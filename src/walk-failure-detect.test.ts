@@ -416,3 +416,38 @@ describe("Wave 9C — D2.1 walkable 200 unserved & D2.2 quiet_rows deferral duri
     expect(g?.unserved).toBe("sample_cap");
   });
 });
+
+describe("Walkable unserved capability lifecycle", () => {
+  it("[MUST-FAIL] holds walkable unserved gap open across quiet_rows, reopens if closed while dependent root is open, and closes on detector capabilityObservation", async () => {
+    rule({ min_count: 2, min_roots: 1, window_rows: 1000, quiet_rows: 10 });
+    const depGap = { id: "dep-root-1", seq: ++head, shape: "gap", role: "detector", writer: "horizon-vessel", gap_id: "horizon:unmodeled:s1", status: "open" };
+    rows.push(depGap);
+    fail("dep-root-1", "sample_tool", "/x", { status: 200, blames: "callee", unserved: "sample_cap", body: "unserved sample_cap" });
+    fail("dep-root-1", "sample_tool", "/x", { status: 200, blames: "callee", unserved: "sample_cap", body: "unserved sample_cap" });
+    const r1 = await report();
+    const g1 = gapRows().find((g) => g.unserved === "sample_cap");
+    expect(r1.classes.find((c) => c.tool === "sample_tool")?.action).toBe("opened");
+    expect(g1?.status).toBe("open");
+
+    // Quiet rows + unrelated sample_tool success must NOT close walkable unserved gap without capabilityObservation
+    filler(15);
+    ok("other-root", "sample_tool");
+    const r2 = await report();
+    expect(r2.classes.find((c) => c.gap_id === g1!.gap_id)?.action).toBe("quiet_unexercised");
+    expect(gapRows().filter((g) => g.gap_id === g1!.gap_id).at(-1)?.status).toBe("open");
+
+    // If prematurely closed while dep-root-1 is still open and capabilityObservation absent, detect() reopens it
+    rows.push({ ...g1, id: "premature-close", seq: ++head, status: "closed", closed_reason: "premature" });
+    const r3 = await report();
+    expect(r3.classes.find((c) => c.gap_id === g1!.gap_id)?.action).toBe("reopened");
+    const reopened = gapRows().filter((g) => g.gap_id === g1!.gap_id).at(-1);
+    expect(reopened?.status).toBe("open");
+    expect("closed_reason" in (reopened ?? {})).toBe(false);
+
+    // Once detector emits capabilityObservation { served: "sample_cap" }, detect() closes it
+    rows.push({ id: "cap-obs-1", seq: ++head, shape: "capabilityObservation", role: "detector", writer: "horizon-vessel", served: "sample_cap" });
+    const r4 = await report();
+    expect(r4.classes.find((c) => c.gap_id === g1!.gap_id)?.action).toBe("closed");
+    expect(gapRows().filter((g) => g.gap_id === g1!.gap_id).at(-1)?.status).toBe("closed");
+  });
+});

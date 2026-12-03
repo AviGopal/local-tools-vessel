@@ -63,9 +63,13 @@ export const detect = async (): Promise<Report> => {
   const fromIds = [...new Set(pool.filter((r) => r.shape === "selection" && typeof r.from === "string").map((r) => String(r.from)))];
   const asked = fromIds.length === 0 ? [] : await read({ ids: fromIds });
   if (!Array.isArray(asked)) return asked;
-  const [gaps, cwRows] = await Promise.all([read({ shape: "gap" }), read({ shape: "change_wanted" })]);
+  const [gaps, cwRows, capObs] = await Promise.all([read({ shape: "gap" }), read({ shape: "change_wanted" }), read({ shape: "capabilityObservation" })]);
   if (!Array.isArray(gaps)) return gaps;
   if (!Array.isArray(cwRows)) return cwRows;
+  const servedRows = Array.isArray(capObs) ? capObs : [];
+  const latestByGapId = new Map<string, Row>();
+  for (const g of [...gaps].sort((a, b) => a.seq - b.seq)) if (typeof g.gap_id === "string" && g.gap_id !== "") latestByGapId.set(g.gap_id, g);
+  const openRootIds = new Set([...latestByGapId.values()].filter((g) => g.status === "open" && typeof g.id === "string").map((g) => String(g.id)));
   const mine = gaps.filter((g) => g.writer === WRITER && g.role === ROLE && String(g.gap_id ?? "").startsWith(GAP_PREFIX)).sort((a, b) => a.seq - b.seq);
   const latest = new Map<string, Row>(), rootsOf = new Map<string, Set<string>>(), episodeIdsOf = new Map<string, Set<string>>();
   for (const g of mine) {
@@ -112,16 +116,38 @@ export const detect = async (): Promise<Report> => {
     if (!same) await put(row);
     out.push(filed);
   }
+  const stripMeta = (g: Row): Record<string, unknown> =>
+    Object.fromEntries(Object.entries(g).filter(([f]) => !["id", "seq", "t", "writer", "role", "by_key", "closed_reason"].includes(f)));
   for (const [gap_id, g] of latest) {
-    if (seen.has(gap_id) || g.status !== "open") continue;
+    if (seen.has(gap_id)) continue;
     const key = gap_id.slice(GAP_PREFIX.length), k = all.get(key), last = Number(k?.last_seq ?? g.last_seq ?? 0);
+    const isWalkableCap = typeof g.unserved === "string" && g.unserved !== "" && g.walkable !== false;
+    const capServed = isWalkableCap && servedRows.some((r) => r.role === "detector" && r.served === g.unserved && r.seq > last);
+    const hasBlockedOpenRoot = isWalkableCap && !capServed && Array.isArray(g.roots) && g.roots.some((rid) => openRootIds.has(String(rid)));
+    if (g.status !== "open") {
+      if (hasBlockedOpenRoot) {
+        const reopened = Number(g.reopened ?? 0) + 1;
+        await put({ ...stripMeta(g), status: "open", reopened, head: at });
+        out.push({ gap_id, class: key, tool: String(g.tool), count: Number(g.count ?? 0), roots: Number(g.root_count ?? 0), walkable: true, action: "reopened" });
+      }
+      continue;
+    }
     const filed: Filed = { gap_id, class: key, tool: String(g.tool), count: Number(g.count ?? 0), roots: Number(g.root_count ?? 0), walkable: g.walkable !== false, action: "unchanged" };
+    if (isWalkableCap) {
+      if (capServed) {
+        filed.action = "closed";
+        await put({ ...stripMeta(g), status: "closed", closed_reason: `capability ${String(g.unserved)} verified served by detector`, head: at });
+      } else {
+        filed.action = "quiet_unexercised";
+      }
+      out.push(filed);
+      continue;
+    }
     if (at - last >= rule.quiet_rows && !activeRepair(gap_id)) {
       const tool = { kind: g.kind, ...(k ?? {}), tool: String(g.tool) } as Klass;
       if (exercised(asRead, tool, last)) {
         filed.action = "closed";
-        await put({ ...Object.fromEntries(Object.entries(g).filter(([f]) => !["id", "seq", "t", "writer", "role", "by_key"].includes(f))),
-          status: "closed", closed_reason: `no failure of this class for ${at - last} rows, and its tool was called since without it`, head: at });
+        await put({ ...stripMeta(g), status: "closed", closed_reason: `no failure of this class for ${at - last} rows, and its tool was called since without it`, head: at });
       } else filed.action = "quiet_unexercised";
     }
     out.push(filed);
