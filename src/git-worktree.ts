@@ -41,7 +41,8 @@ async function freshClone(trees: string, repo: string, base: string, superBase: 
   }
   let carried: { carried_from?: string; carry_conflict?: boolean } = {};
   if (fromCwd && fromCwd.startsWith(trees + "/") && isRepo(fromCwd)) {
-    const mb = await git(["-C", fromCwd, "merge-base", "HEAD", base], tmpdir());
+    const ob = await git(["-C", fromCwd, "rev-parse", "--verify", `refs/remotes/origin/${branch}`], tmpdir());
+    const mb = ob.exit_code === 0 ? ob : await git(["-C", fromCwd, "merge-base", "HEAD", base], tmpdir());
     const diffBase = mb.exit_code === 0 && mb.stdout.trim() ? mb.stdout.trim() : "HEAD~1";
     const diff = await git(["-C", fromCwd, "diff", "--binary", diffBase], tmpdir());
     if (diff.exit_code === 0 && diff.stdout.trim() !== "") {
