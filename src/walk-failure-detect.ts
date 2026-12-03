@@ -107,7 +107,7 @@ export const detect = async (): Promise<Report> => {
       blames: k.blames, waits_for: k.waits_for, status_band: k.status_band, signature: k.signature.slice(0, 500), example: k.example,
       count: k.failures.length, root_count: k.roots.length, roots: k.roots.slice(-EVIDENCE), evidence: k.failures.slice(-EVIDENCE),
       first_seq: k.first_seq, last_seq: k.last_seq, reopened, window_rows: rule.window_rows, head: at }
-    const same = prev !== undefined && prev.status === "open" && prev.count === row.count && prev.root_count === row.root_count && prev.walkable === row.walkable && prev.class === row.class && prev.vessel_id === row.vessel_id && prev.unserved === row.unserved;
+    const same = prev !== undefined && prev.status === "open" && prev.walkable === row.walkable && prev.class === row.class && prev.vessel_id === row.vessel_id && prev.unserved === row.unserved;
     filed.action = same ? "unchanged" : prev === undefined ? "opened" : prev.status !== "open" ? "reopened" : "updated";
     if (!same) await put(row);
     out.push(filed);

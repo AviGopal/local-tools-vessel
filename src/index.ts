@@ -325,7 +325,8 @@ const gapCheck = gapCheckVia();
 
 const gitWorktree: ResolverHandler = async (ctx) => {
   const repo = pstr(ctx, "repo");
-  return repo ? makeWorktree(repo, process.env).catch(refusedOrError) : { error: "repo is required" };
+  const fromCwd = pstr(ctx, "from_cwd");
+  return repo ? makeWorktree(repo, process.env, fromCwd || undefined).catch(refusedOrError) : { error: "repo is required" };
 };
 
 function lineNumber(text: string, idx: number): number {

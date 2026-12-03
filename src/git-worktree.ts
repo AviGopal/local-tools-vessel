@@ -10,10 +10,10 @@ import { containmentZones, type Env } from "./write-containment.js";
 
 export { walkTreesDir };
 const NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
-export type Worktree = { shape: "gitWorktree"; cwd: string; repo: string; branch: string; base: string; super_base: string; origin_url: string; committed_tree?: string } | { error: string };
+export type Worktree = { shape: "gitWorktree"; cwd: string; repo: string; branch: string; base: string; super_base: string; origin_url: string; committed_tree?: string; carried_from?: string; carry_conflict?: boolean } | { error: string };
 const isRepo = (p: string): boolean => { try { return statSync(join(p, ".git")).isDirectory(); } catch { return false; } };
 
-export async function makeWorktree(repo: string, env: Env = process.env): Promise<Worktree> {
+export async function makeWorktree(repo: string, env: Env = process.env, fromCwd?: string): Promise<Worktree> {
   if (!NAME.test(repo)) return { error: `repo must be "super" or a vessel's name, not ${JSON.stringify(repo)}` };
   const zones = containmentZones(env), superDir = zones.supers[0];
   if (!superDir) return { error: "this node has no super-repo clone: nothing would judge a commit" };
@@ -25,10 +25,10 @@ export async function makeWorktree(repo: string, env: Env = process.env): Promis
   if (!base || !superBase || !origin || !branch || branch === "HEAD") return { error: `the copy of ${repo} has no branch, HEAD or origin to clone from` };
   const trees = walkTreesDir(env);
   mkdirSync(trees, { recursive: true, mode: 0o755 });
-  return withClones(() => freshClone(trees, repo, base, superBase, origin, branch, source));
+  return withClones(() => freshClone(trees, repo, base, superBase, origin, branch, source, fromCwd));
 }
 
-async function freshClone(trees: string, repo: string, base: string, superBase: string, origin: string, branch: string, source: string): Promise<Worktree> {
+async function freshClone(trees: string, repo: string, base: string, superBase: string, origin: string, branch: string, source: string, fromCwd?: string): Promise<Worktree> {
   const id = `${repo}-${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 8)}`, cwd = agentWritableDir(join(trees, id));
   const steps: string[][] = [
     ["clone", "--quiet", "--no-hardlinks", "--no-checkout", "--upload-pack=git -c 'safe.directory=*' upload-pack", source, cwd],
@@ -39,7 +39,22 @@ async function freshClone(trees: string, repo: string, base: string, superBase: 
     const r = await git(args, tmpdir(), { timeoutMs: 300_000 });
     if (r.exit_code !== 0) return { error: `git ${args.find((a) => !a.startsWith("-") && a !== cwd)} failed: ${r.stderr.slice(-500)}` };
   }
-  return { shape: "gitWorktree", cwd, repo, branch, base, super_base: superBase, origin_url: origin, ...(await committedTree(cwd)) };
+  let carried: { carried_from?: string; carry_conflict?: boolean } = {};
+  if (fromCwd && fromCwd.startsWith(trees + "/") && isRepo(fromCwd)) {
+    const mb = await git(["-C", fromCwd, "merge-base", "HEAD", base], tmpdir());
+    const diffBase = mb.exit_code === 0 && mb.stdout.trim() ? mb.stdout.trim() : "HEAD~1";
+    const diff = await git(["-C", fromCwd, "diff", "--binary", diffBase], tmpdir());
+    if (diff.exit_code === 0 && diff.stdout.trim() !== "") {
+      const { writeFileSync: wfs, unlinkSync } = await import("node:fs");
+      const pf = join(tmpdir(), `wt-carry-${Date.now()}-${Math.random().toString(36).slice(2)}.patch`);
+      wfs(pf, diff.stdout);
+      const ap = await git(["-C", cwd, "apply", "--3way", pf], tmpdir());
+      try { unlinkSync(pf); } catch {}
+      if (ap.exit_code === 0) carried = { carried_from: fromCwd };
+      else { await git(["-C", cwd, "reset", "--hard", "HEAD"], tmpdir()); carried = { carry_conflict: true }; }
+    }
+  }
+  return { shape: "gitWorktree", cwd, repo, branch, base, super_base: superBase, origin_url: origin, ...carried, ...(await committedTree(cwd)) };
 }
 
 export type Unread = { exit_code: number; stderr_class: "timeout" | "dubious_ownership" | "not_a_repository" | "lock" | "permission" | "other" };
