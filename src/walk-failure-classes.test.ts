@@ -191,4 +191,15 @@ describe("walk failure classes", () => {
     expect(ks.find((k) => k.status_band === "0")?.infra).toBe(true)
     expect(ks.find((k) => k.waits_for === "person")?.infra).toBe(true)
   })
+
+  test("[MUST-FAIL] unused classes skip generic run/ephemeral and produce/* meta-runners while keeping call/* and run/<tplId>", () => {
+    const rows: Row[] = [
+      { id: "su-eph", seq: ++n, shape: "selection", role: "walk", root: "r1", a: "run/ephemeral", use: { r: 0, key: "u1" } },
+      { id: "su-prod", seq: ++n, shape: "selection", role: "walk", root: "r1", a: "produce/request/ch1", use: { r: 0, key: "u2" } },
+      { id: "su-call", seq: ++n, shape: "selection", role: "walk", root: "r1", a: "call/fs_edit", use: { r: 0, key: "u3" } },
+      { id: "su-tpl", seq: ++n, shape: "selection", role: "walk", root: "r1", a: "run/tpl-abc", use: { r: 0, key: "u4" } },
+    ]
+    const unusedTools = classesOf(rows).filter((k) => k.kind === "unused").map((k) => k.tool).sort()
+    expect(unusedTools).toEqual(["call/fs_edit", "run/tpl-abc"])
+  })
 })

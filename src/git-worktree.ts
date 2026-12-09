@@ -2,11 +2,11 @@
 import { mkdirSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { git, vesselGit } from "./git-commit.js";
+import { currentProtectedList, gatePublicDir, git, protectedListAt, vesselGit } from "./git-commit.js";
 import { agentWritableDir } from "./shell-privilege.js";
 import { withClones } from "./clones-lock.js";
 import { walkTreesDir } from "./tool-roots.js";
-import { containmentZones, type Env } from "./write-containment.js";
+import { containmentZones, SCOPE_REL, scopeEntryFor, type Env } from "./write-containment.js";
 
 export { walkTreesDir };
 const NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
@@ -19,6 +19,14 @@ export async function makeWorktree(repo: string, env: Env = process.env, fromCwd
   if (!superDir) return { error: "this node has no super-repo clone: nothing would judge a commit" };
   const source = repo === "super" ? superDir : join(zones.clones, repo);
   if (!isRepo(source)) return { error: `this node has no copy of ${repo}` };
+  if (repo !== "super") {
+    const gated = await currentProtectedList(superDir, gatePublicDir(env));
+    const list = "excluded" in gated ? gated : await protectedListAt((p) => vesselGit(["show", `HEAD:${p}`], superDir).then((r) => (r.exit_code === 0 ? r.stdout : null)), superDir);
+    if ("excluded" in list) {
+      const prot = scopeEntryFor(`repos/${repo}/`, list.excluded);
+      if (prot !== null) return { error: `${repo} is protected (${prot}) in ${SCOPE_REL}: no clone may change it` };
+    }
+  }
   const read = async (args: string[], cwd: string) => { const r = await vesselGit(args, cwd); return r.exit_code === 0 ? r.stdout.trim() : null; };
   const base = await read(["rev-parse", "HEAD"], source), superBase = await read(["rev-parse", "HEAD"], superDir);
   const origin = await read(["config", "--get", "remote.origin.url"], source), branch = await read(["rev-parse", "--abbrev-ref", "HEAD"], source);

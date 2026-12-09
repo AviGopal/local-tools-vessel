@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
-import { existsSync, readdirSync, readFileSync } from "node:fs"
-import { join, relative } from "node:path"
+import { existsSync, readdirSync } from "node:fs"
 import { readRows, resolveRecords, writeRecord } from "./walk-rows"
+import { canonicalKey, closedEpisodes, compileEpisodeSubChains } from "./trace-compile"
 
 type Row = Record<string, unknown> & { shape: string; id: string; seq: number }
 const GAP_SHAPE = "gap", WRITER = "posterior-drift-detector", SKIP_META = new Set(["id", "seq", "t", "writer", "role", "by_key", "read_as_fact", "fields_omitted"]), NON_REQ_STATUS = new Set([401, 403, 408, 429])
@@ -13,31 +13,6 @@ const debitedFailure = (r: Row): boolean => {
   const st = Number(r.status); return st === 200 || (st >= 400 && st < 500 && !NON_REQ_STATUS.has(st))
 }
 const stripMeta = (g: Row): Record<string, unknown> => { const out = Object.fromEntries(Object.entries(g).filter(([k]) => !SKIP_META.has(k))); if (typeof out.meta === "object" && out.meta !== null && !Array.isArray(out.meta)) out.meta = Object.fromEntries(Object.entries(out.meta as Record<string, unknown>).filter(([k]) => k !== "read_as_fact" && k !== "fields_omitted")); return out }
-const tsFiles = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)).flatMap((ent) => { const p = join(dir, ent.name); return ent.isDirectory() ? tsFiles(p) : ent.name.endsWith(".ts") && ![".test.ts", ".spec.ts", ".test-helper.ts", ".d.ts"].some((s) => ent.name.endsWith(s)) ? [p] : [] })
-export const auditFleetSoundness = (vesselsGitDir: string, repos: string[]): { findings: Array<Record<string, unknown>>; scanned: Set<string> } => {
-  const findings: Array<Record<string, unknown>> = [], scanned = new Set<string>()
-  for (const repo of [...repos].sort()) {
-    const src = join(vesselsGitDir, repo, "src"); if (!existsSync(src)) continue
-    const files = tsFiles(src).map((f) => ({ rel: relative(src, f).replace(/\\/g, "/"), txt: readFileSync(f, "utf8") }))
-    const total = files.reduce((n, f) => n + f.txt.split(/\r?\n/).length, 0); if (total === 0 || total > 5000) continue
-    scanned.add(repo)
-    for (const { rel, txt } of files) {
-      const lines = txt.split(/\r?\n/); if (lines.length > 200) continue
-      const ah = lines.map((ln) => ln.includes("for (") ? null : /typeof\s+([A-Za-z_$][\w$]*)\s*(?:===|!==)\s*"object"[^\n]*Object\.hasOwn\(\1\b/.exec(ln)).find((m) => m && !txt.includes(`Array.isArray(${m[1]})`))
-      const pd = !ah && lines.some((ln) => /^\s*(?:export\s+)?(?:const|let)\b/.test(ln) && /\b\w+\s*:\s*Record<string,\s*[^\n=;]+>\s*=\s*\{\s*\}/.test(ln)) && !txt.includes("Object.create(null)")
-      const expBlocks = !ah && !pd ? `\n${txt}`.split(/\n(?=(?:export\s+)?(?:const|function|async\s+function)\s)/).filter((b) => b.trimStart().startsWith("export ")) : []
-      const ao = expBlocks.map((b) => { const m = /typeof\s+([A-Za-z_$][\w$]*)\s*(?:===|!==)\s*"object"/.exec(b); return m && new RegExp(`\\b${m[1]}\\s+as\\s+Record<string,`).test(b) && !b.includes(`Array.isArray(${m[1]})`) ? m : null }).find(Boolean)
-      const nn = !ao ? expBlocks.map((b) => !b.includes("Number.isFinite") ? /typeof\s+([A-Za-z_$][\w$]*)(?:\?\.|\.)(\w+)\s*===\s*"number"\s*\?\s*\1(?:\?\.|\.)\2\s*:\s*undefined/.exec(b) : null).find(Boolean) : undefined
-      const hit = ah ? { key: "array-hasown", summary: `In src/${rel}, Object.hasOwn(${ah[1]}, ...) guards typeof ${ah[1]} === "object" without !Array.isArray(${ah[1]}), accepting array index/length keys when ${ah[1]} is an array. Guard with !Array.isArray(${ah[1]}) and add a [MUST-FAIL] unit test.` }
-        : pd ? { key: "proto-dict", summary: `In src/${rel}, Record<string, ...> accumulator is initialized with {} instead of Object.create(null), leaking Object.prototype keys (e.g. toString/constructor) under "in" lookups. Initialize with Object.create(null) as Record<string, ...> and add a [MUST-FAIL] unit test.` }
-        : ao ? { key: "array-object", summary: `In src/${rel}, exported helper checks typeof ${ao[1]} against "object" and casts ${ao[1]} as Record<string, ...> without Array.isArray(${ao[1]}), accepting arrays as plain objects. Reject arrays with Array.isArray(${ao[1]}) and add a [MUST-FAIL] unit test.` }
-        : nn ? { key: "nan-number", summary: `In src/${rel}, exported helper accepts typeof ${nn[1]}.${nn[2]} === "number" without Number.isFinite, propagating NaN/Infinity as a valid numeric ${nn[2]}. Guard with Number.isFinite and add a [MUST-FAIL] unit test.` }
-        : undefined
-      if (hit) { findings.push({ shape: GAP_SHAPE, gap_id: `soundness:${repo}:${rel}`, status: "open", walkable: true, category: "code_soundness", severity: "medium", repo, rule: hit.key, summary: hit.summary, meta: { sources: [`repos/${repo}/src/${rel}`] } }); break }
-    }
-  }
-  return { findings, scanned }
-}
 
 export const detectPosteriorDrift = (rows: Row[], windowRows = 400): { findings: Array<{ cell: string; repeats: number; open_gap: boolean }>; gaps: Array<Record<string, unknown>> } => {
   const head = rows.reduce((m, r) => Math.max(m, r.seq), 0), cutoff = Math.max(0, head - windowRows), failedSels = new Set(rows.filter(debitedFailure).map((r) => String(r.selection_ref)))
@@ -69,46 +44,350 @@ const hopHas = (r: Row, sh: string): boolean => r.shape === sh || (r.shape === "
 const unwrap = (b: unknown): Record<string, unknown> => { const c = (b as { content?: unknown } | null)?.content; return (typeof c === "object" && c !== null ? c : b ?? {}) as Record<string, unknown> }
 export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps: { write?: typeof writeRecord; vesselsGitDir?: string; walkTreesDir?: string } = {}): Promise<Record<string, unknown>> => {
   const writeFn = deps.write ?? writeRecord
-  let rows: Row[] | undefined = Array.isArray(pointer.rows) ? (pointer.rows as Row[]) : undefined, gapRows: Row[], repoRows: Row[], obsRows: Row[], tplRows: Row[] = [], rhythmRows: Row[] = [], head = 0
+  let rows: Row[] | undefined = Array.isArray(pointer.rows) ? (pointer.rows as Row[]) : undefined, gapRows: Row[], obsRows: Row[], tplRows: Row[] = [], rhythmRows: Row[] = [], schemaRows: Row[] = [], fullPool: Row[] = [], head = 0
   if (rows === undefined) {
     const headRes = await resolveRecords({ head: true }); if ("error" in headRes) return { shape: "posteriorDriftReport", error: headRes.error }
     head = Number(unwrap(headRes.body).at_seq ?? 0); const from4k = Math.max(0, head - 4000)
-    const bs = await Promise.all([readRows({ shape: "selection", after_seq: from4k }), readRows({ shape: "failure", after_seq: from4k }), readRows({ shape: GAP_SHAPE, stored: true }), readRows({ shape: "repository" }), readRows({ shape: "gapObservation", after_seq: from4k }), readRows({ shape: "hop", where: { phase: "ended" }, after_seq: from4k }), readRows({ shape: "activity_template" }), readRows({ shape: "rhythm" }), readRows({ shape: "walkTreesReclaim", after_seq: from4k }), readRows({ shape: "gitLand", after_seq: from4k })])
+    const bs = await Promise.all([readRows({ shape: "selection", after_seq: from4k }), readRows({ shape: "failure", after_seq: from4k }), readRows({ shape: GAP_SHAPE, stored: true }), readRows({ shape: "gapObservation", after_seq: from4k }), readRows({ shape: "hop", where: { phase: "ended" }, after_seq: from4k }), readRows({ shape: "activity_template" }), readRows({ shape: "rhythm" }), readRows({ shape: "walkTreesReclaim", after_seq: from4k }), readRows({ shape: "shape_schema" }), readRows({ shape: "outcome", limit: 100 }), readRows({ shape: "hop", where: { phase: "started" }, after_seq: from4k }), readRows({ where: { role: "person" }, after_seq: from4k }), readRows({ where: { role: "described" }, after_seq: from4k }), readRows({ where: { role: "walk" }, after_seq: from4k })])
     for (const b of bs) if (!Array.isArray(b)) return { shape: "posteriorDriftReport", error: b.error }
-    rows = [...(bs[0] as Row[]), ...(bs[1] as Row[])]; gapRows = bs[2] as Row[]; repoRows = bs[3] as Row[]; obsRows = [...(bs[4] as Row[]), ...(bs[5] as Row[]), ...(bs[8] as Row[]), ...(bs[9] as Row[])]; tplRows = bs[6] as Row[]; rhythmRows = bs[7] as Row[]
-  } else { gapRows = rows; repoRows = rows; obsRows = rows; tplRows = rows.filter((r) => r.shape === "activity_template"); rhythmRows = rows.filter((r) => r.shape === "rhythm"); head = rows.reduce((m, r) => Math.max(m, r.seq), 0) }
-  const latestGap = new Map<string, Row>(), latestOpen = new Map<string, Row>(), latestRepo = new Map<string, Row>()
+    rows = [...(bs[0] as Row[]), ...(bs[1] as Row[])]; gapRows = bs[2] as Row[]; obsRows = [...(bs[3] as Row[]), ...(bs[4] as Row[]), ...(bs[7] as Row[])]; tplRows = bs[5] as Row[]; rhythmRows = bs[6] as Row[]; schemaRows = bs[8] as Row[]
+    const pm = new Map<string, Row>(); for (const b of bs) for (const r of b as Row[]) pm.set(r.id, r)
+    const missingRoots = [...new Set((bs[0] as Row[]).map((s) => typeof s.root === "string" ? s.root : "").filter((id) => id !== "" && !pm.has(id)))].slice(0, 100)
+    if (missingRoots.length > 0) { const mr = await readRows({ ids: missingRoots }); if (Array.isArray(mr)) for (const r of mr as Row[]) pm.set(r.id, r) }
+    fullPool = [...pm.values()]
+  } else { gapRows = rows; obsRows = rows; tplRows = rows.filter((r) => r.shape === "activity_template"); rhythmRows = rows.filter((r) => r.shape === "rhythm"); schemaRows = rows.filter((r) => r.shape === "shape_schema"); fullPool = rows; head = rows.reduce((m, r) => Math.max(m, r.seq), 0) }
+  const latestGap = new Map<string, Row>(), latestOpen = new Map<string, Row>()
   for (const g of gapRows.filter((r) => r.shape === GAP_SHAPE && typeof r.gap_id === "string" && r.gap_id !== "").sort((a, b) => a.seq - b.seq)) { latestGap.set(String(g.gap_id), g); if (g.status === "open") latestOpen.set(String(g.gap_id), g) }
-  for (const r of repoRows.filter((x) => x.shape === "repository" && typeof x.repo === "string").sort((a, b) => a.seq - b.seq)) latestRepo.set(String(r.repo), r)
   const { findings, gaps } = detectPosteriorDrift(rows), activeDrift = new Set(gaps.map((g) => String(g.gap_id))), passObs = passObsSeqByGap(obsRows), hasSels = rows.some((r) => r.shape === "selection")
-  const activeRepos = [...latestRepo.values()].filter((r) => r.retired !== true && String(r.repo) !== "" && String(r.repo) !== "super" && typeof r.branch === "string" && r.branch !== "").map((r) => String(r.repo))
-  const soundness = (deps.vesselsGitDir !== undefined || !Array.isArray(pointer.rows)) ? auditFleetSoundness(deps.vesselsGitDir ?? "/workspace/git/vessels", activeRepos) : { findings: [], scanned: new Set<string>() }
-  const openSoundIds = new Set(soundness.findings.map((f) => String(f.gap_id)))
   const wtScan = (deps.walkTreesDir !== undefined || !Array.isArray(pointer.rows)) ? scanWalkTrees(deps.walkTreesDir ?? "/workspace/git/walk-trees") : undefined
   const opFindings: Array<Record<string, unknown>> = []
-  if (wtScan) for (const [pfx, cnt] of [...wtScan.byPrefix.entries()].sort(([a], [b]) => a.localeCompare(b))) if (cnt > 25) opFindings.push({ shape: GAP_SHAPE, gap_id: `maintenance:walk-trees:${pfx}`, status: "open", walkable: true, category: "operational_maintenance", severity: "medium", goal_vector: { walkTreesReclaim: 1, posteriorDriftReport: 0.8 }, summary: `/workspace/git/walk-trees holds ${cnt} scratch clones for ${pfx} (> 25 threshold). Reclaim closed scratch clones with walk_trees_reclaim ({ prune_closed: true }) and verify clearance with posterior_drift_check (e.g. a 2-step request.calls [walk_trees_reclaim, posterior_drift_check]).` })
+  if (wtScan) for (const [pfx, cnt] of [...wtScan.byPrefix.entries()].sort(([a], [b]) => a.localeCompare(b))) if (cnt > 25) opFindings.push({ shape: GAP_SHAPE, gap_id: `maintenance:walk-trees:${pfx}`, status: "open", walkable: true, category: "operational_maintenance", severity: "medium", goal_vector: { walkTreesReclaim: 1, posteriorDriftReport: 0.8 }, summary: `/workspace/git/walk-trees holds ${cnt} scratch clones for ${pfx} (> 25 threshold).` })
   const latestRhythm = new Map<string, Row>()
-  for (const r of rhythmRows.filter((x) => x.role === "owner" && typeof x.template === "string").sort((a, b) => a.seq - b.seq)) latestRhythm.set(String(r.template), r)
+  for (const r of rhythmRows.filter((x) => x.role === "owner" && (typeof x.template === "string" || typeof x.target === "string")).sort((a, b) => a.seq - b.seq)) latestRhythm.set(String(r.template ?? r.target), r)
   const scheduledTpls = new Set([...latestRhythm.entries()].filter(([, r]) => r.retired !== true).map(([k]) => k))
-  const gradFindings: Array<Record<string, unknown>> = []
+  const latestDescSchema = new Map<string, Row>()
+  for (const s of schemaRows.filter((x) => x.role === "described" && typeof x.target === "string" && x.target !== "").sort((a, b) => a.seq - b.seq)) {
+    latestDescSchema.set(`${String(s.target)}|${String(s.variant ?? "")}`, s)
+  }
+  const supersededTargets = new Set<string>()
+  for (const s of latestDescSchema.values()) {
+    if (s.retired === true) continue
+    for (const sup of [s.supersedes ?? []].flat()) {
+      if (typeof sup === "string" && sup.trim() !== "") supersededTargets.add(sup.trim())
+    }
+  }
+  const MAX_ACTIVE_SCHEMAS_PER_INPUT = 8
+  const refinedInputs = new Set<string>(), latestRefiningSchemaByIn = new Map<string, Row>(), activeCountByIn = new Map<string, number>(), targetToInput = new Map<string, string>()
+  const activeDescSchemas: Row[] = []
+  for (const s of latestDescSchema.values()) {
+    if (s.retired === true) continue
+    const tgt = String(s.target ?? "")
+    if (tgt === "" || supersededTargets.has(tgt)) continue
+    activeDescSchemas.push(s)
+    for (const e of [s.inputs ?? []].flat()) {
+      const sh = typeof e === "object" && e !== null ? String((e as { shape?: unknown }).shape ?? "") : String(e ?? "")
+      if (sh !== "") {
+        refinedInputs.add(sh)
+        const prev = latestRefiningSchemaByIn.get(sh)
+        if (!prev || s.seq > prev.seq) latestRefiningSchemaByIn.set(sh, s)
+        activeCountByIn.set(sh, (activeCountByIn.get(sh) ?? 0) + 1)
+        targetToInput.set(tgt, sh)
+      }
+    }
+  }
+  const gradFindings: Array<Record<string, unknown>> = [], superposedFindings: Array<Record<string, unknown>> = []
   const earnedTpls = tplRows.filter((t) => (t.role === "walk" || t.role === "described") && t.retired !== true && !scheduledTpls.has(t.id))
-  if (earnedTpls.length > 0) {
+  const statsByTpl = new Map<string, { n?: number; alpha?: number; beta?: number; from?: string }>()
+  const statsBySchema = new Map<string, { n?: number; alpha?: number; beta?: number; from?: string }>()
+  if (earnedTpls.length > 0 || activeDescSchemas.length > 0) {
     let posts: Array<{ n?: number; alpha?: number; beta?: number; from?: string }> | undefined
-    if (!Array.isArray(pointer.rows)) {
-      const pRes = await resolveRecords({ type: "posterior", as_of_seq: head, cells: earnedTpls.map((t) => `run/${t.id}`) })
+    const cellsToAsk = [
+      ...earnedTpls.map((t) => `run/${t.id}`),
+      ...activeDescSchemas.map((s) => `schema/${String(s.target)}`),
+    ]
+    if (!Array.isArray(pointer.rows) && cellsToAsk.length > 0) {
+      const pRes = await resolveRecords({ type: "posterior", as_of_seq: head, cells: cellsToAsk })
       const pBody = "error" in pRes ? undefined : unwrap(pRes.body)
       if (Array.isArray(pBody?.posts)) posts = pBody.posts as Array<{ n?: number; alpha?: number; beta?: number; from?: string }>
     }
     earnedTpls.forEach((tpl, i) => {
       const st = (tpl.own_stats as { n?: number; alpha?: number; beta?: number; from?: string } | undefined) ?? posts?.[i]
+      if (st) statsByTpl.set(tpl.id, st)
       if (!st || st.from === "kind" || st.from === "none") return
       const a = Number(st.alpha ?? 1), b = Number(st.beta ?? 1), n = typeof st.n === "number" ? Number(st.n) : Math.max(0, a + b - 2)
-      if (n >= 8 && a / (a + b) >= 0.85) gradFindings.push({ shape: GAP_SHAPE, gap_id: `graduation:${tpl.id.slice(0, 16)}`, status: "open", walkable: true, category: "resolver_graduation", severity: "low", repo: "local-tools-vessel", template_ref: tpl.id, summary: `Compiled activity_template ${tpl.id} reached n=${n.toFixed(0)} and mean=${(a / (a + b)).toFixed(2)} (>= 0.85); graduate into a deterministic local-tools-vessel resolver.` })
+      if (n >= 8 && a / (a + b) >= 0.85) gradFindings.push({ shape: GAP_SHAPE, gap_id: `graduation:${tpl.id.slice(0, 16)}`, status: "open", walkable: true, category: "resolver_graduation", severity: "low", template_ref: tpl.id, summary: `Compiled activity_template ${tpl.id} reached n=${n.toFixed(0)} and mean=${(a / (a + b)).toFixed(2)} (>= 0.85); graduate into a deterministic resolver.` })
+    })
+    activeDescSchemas.forEach((sch, j) => {
+      const st = (sch.own_stats as { n?: number; alpha?: number; beta?: number; from?: string } | undefined) ?? posts?.[earnedTpls.length + j]
+      if (st) statsBySchema.set(String(sch.target), st)
     })
   }
-  const lastLandSeq = obsRows.filter((r) => hopHas(r, "gitLand")).reduce((m, r) => Math.max(m, Number(r.seq ?? 0)), -1)
-  const landSeqByRoot = new Map<string, number>()
-  for (const r of obsRows) if (r.shape === "gitLand") for (const ref of [r.input_refs].flat().map(String)) if (Number(r.seq ?? 0) > (landSeqByRoot.get(ref) ?? -1)) landSeqByRoot.set(ref, Number(r.seq ?? 0))
+  const inputExcerptOf = (row: Row | undefined): string => {
+    if (!row) return ""
+    const parts: string[] = []
+    for (const [k, v] of Object.entries(row)) {
+      if (SKIP_META.has(k) || k === "shape" || k === "user_id" || k === "input_refs" || k === "pool_refs") continue
+      if (typeof v === "string" && v.trim() !== "") parts.push(`${k}=${v.trim().slice(0, 160)}`)
+      else if (typeof v === "object" && v !== null && !Array.isArray(v)) {
+        for (const [k2, v2] of Object.entries(v as Record<string, unknown>)) {
+          if (!SKIP_META.has(k2) && typeof v2 === "string" && v2.trim() !== "") parts.push(`${k}.${k2}=${v2.trim().slice(0, 160)}`)
+        }
+      }
+    }
+    return parts.join("; ").slice(0, 240)
+  }
+  const rawInputStringsOf = (row: Row | undefined): string => {
+    if (!row) return ""
+    const parts: string[] = []
+    for (const [k, v] of Object.entries(row)) {
+      if (SKIP_META.has(k) || k === "shape" || k === "user_id" || k === "input_refs" || k === "pool_refs") continue
+      if (typeof v === "string" && v.trim() !== "") parts.push(v.trim())
+      else if (typeof v === "object" && v !== null && !Array.isArray(v)) {
+        for (const [k2, v2] of Object.entries(v as Record<string, unknown>)) {
+          if (!SKIP_META.has(k2) && typeof v2 === "string" && v2.trim() !== "") parts.push(v2.trim())
+        }
+      }
+    }
+    return parts.join(" ")
+  }
+  const callArgStringsOf = (chains: Array<{ tpl: { calls: Array<{ pointer?: Record<string, unknown> }> } }>): string[] => {
+    const out: string[] = []
+    const visit = (v: unknown): void => {
+      if (typeof v === "string" && v !== "") out.push(v)
+      else if (Array.isArray(v)) for (const x of v) visit(x)
+      else if (typeof v === "object" && v !== null) for (const x of Object.values(v)) visit(x)
+    }
+    for (const m of chains) for (const c of m.tpl.calls) visit(c.pointer)
+    return out
+  }
+  const BOUND_CH = /[/:=@_.\s"'-]/
+  const sharedInputCallTokens = (inputText: string, callStrings: string[]): string[] => {
+    if (inputText === "" || callStrings.length === 0) return []
+    const seen = new Set<string>(), out: string[] = []
+    for (const m of inputText.matchAll(/[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*/g)) {
+      const tok = m[0]
+      if (tok.length < 3 || /^\d+$/.test(tok) || seen.has(tok)) continue
+      const hit = callStrings.some((s) => {
+        let idx = s.indexOf(tok)
+        while (idx >= 0) {
+          const end = idx + tok.length
+          const okL = idx === 0 || BOUND_CH.test(s[idx - 1]!)
+          const okR = end === s.length || BOUND_CH.test(s[end]!)
+          if (okL && okR) return true
+          idx = s.indexOf(tok, idx + 1)
+        }
+        return false
+      })
+      if (hit) { seen.add(tok); out.push(tok) }
+    }
+    return out.slice(0, 4)
+  }
+  const unparamByIn = new Map<string, Row[]>()
+  for (const tpl of earnedTpls) {
+    const sigIn = (tpl.sig as { in?: unknown } | undefined)?.in
+    if (!Array.isArray(sigIn) || sigIn.length !== 1) continue
+    const inShape = String(sigIn[0] ?? "")
+    if (inShape === "" || inShape === "gap" || inShape === "arm") continue
+    if (!JSON.stringify(tpl.calls ?? []).includes("sig.in")) unparamByIn.set(inShape, [...(unparamByIn.get(inShape) ?? []), tpl])
+  }
+  const callSummaryOf = (tpl: { calls?: unknown }): string => {
+    const cs = Array.isArray(tpl.calls) ? (tpl.calls as Array<{ shape?: unknown; pointer?: Record<string, unknown> }>) : []
+    return cs.slice(0, 3).map((c) => {
+      const vals = Object.entries(c.pointer ?? {}).filter(([, v]) => typeof v === "string" && v !== "").slice(0, 2).map(([k, v]) => `${k}=${String(v).slice(0, 48)}`).join(",")
+      return vals ? `${String(c.shape ?? "")}(${vals})` : String(c.shape ?? "")
+    }).join("->")
+  }
+  const fullById = new Map(fullPool.map((r) => [r.id, r]))
+  const latestSchemaSeqByAxis = new Map<string, number>()
+  const unscopedSchemaSeqByIn = new Map<string, number>()
+  for (const [gid, g] of latestGap) {
+    if (gid.startsWith("topology:axis:") && g.status === "closed") {
+      latestSchemaSeqByAxis.set(gid, Math.max(latestSchemaSeqByAxis.get(gid) ?? 0, Number(g.seq ?? 0)))
+    }
+  }
+  for (const s of activeDescSchemas) {
+    const sel = typeof s.selection_ref === "string" ? fullById.get(s.selection_ref) : undefined
+    const candIds = [sel?.root, ...(Array.isArray(sel?.pool_refs) ? sel.pool_refs : []), ...(Array.isArray(sel?.input_refs) ? sel.input_refs : []), ...(Array.isArray(s.input_refs) ? s.input_refs : [])]
+    let matchedAxis = false
+    for (const cid of candIds) {
+      const gr = typeof cid === "string" ? fullById.get(cid) : undefined
+      const gid = typeof gr?.gap_id === "string" ? gr.gap_id : ""
+      if (gid.startsWith("topology:axis:")) {
+        latestSchemaSeqByAxis.set(gid, Math.max(latestSchemaSeqByAxis.get(gid) ?? 0, s.seq))
+        matchedAxis = true
+      }
+    }
+    if (!matchedAxis) {
+      for (const e of [s.inputs ?? []].flat()) {
+        const sh = typeof e === "object" && e !== null ? String((e as { shape?: unknown }).shape ?? "") : String(e ?? "")
+        if (sh !== "") unscopedSchemaSeqByIn.set(sh, Math.max(unscopedSchemaSeqByIn.get(sh) ?? 0, s.seq))
+      }
+    }
+  }
+  const axisWatermarkOf = (inSh: string, sk: string): number => {
+    let best = unscopedSchemaSeqByIn.get(inSh) ?? 0
+    const pfx = `topology:axis:${inSh}:`
+    for (const [gid, wSeq] of latestSchemaSeqByAxis) {
+      if (!gid.startsWith(pfx) || wSeq <= best) continue
+      const cSkel = gid.slice(pfx.length)
+      if (cSkel !== "" && (sk.includes(cSkel) || cSkel.includes(sk))) best = wSeq
+    }
+    return best
+  }
+  const settledByInShape = new Map<string, Array<{ rootId: string; epKey: string; skels: Set<string>; callStrings: string[] }>>()
+  const axisGroups = new Map<string, { inShape: string; skel: string; allEps: Set<string>; byCanon: Map<string, Set<string>>; sampleTpls: Map<string, { calls: unknown }>; roots: Set<string>; callStringsByRoot: Map<string, string[]> }>()
+  for (const [rId, epKey] of closedEpisodes(fullPool)) {
+    const rr = fullById.get(rId), inShape = typeof rr?.shape === "string" ? rr.shape : ""
+    if (inShape === "" || inShape === "gap" || inShape === "arm") continue
+    const epSkels = new Set<string>()
+    const rrInputStr = rawInputStringsOf(rr)
+    const subChains = compileEpisodeSubChains(fullPool, rId, { allowUnboundSingleForAxis: true }).filter((m) =>
+      m.tpl.calls.length >= 2 ||
+      JSON.stringify(m.tpl.calls).includes("sig.in[") ||
+      sharedInputCallTokens(rrInputStr, callArgStringsOf([m])).length > 0,
+    )
+    for (const m of subChains) epSkels.add(m.tpl.calls.map((c) => c.shape).join("->"))
+    settledByInShape.set(inShape, [...(settledByInShape.get(inShape) ?? []), { rootId: rId, epKey, skels: epSkels, callStrings: callArgStringsOf(subChains) }])
+    for (const m of subChains) {
+      const tpl = m.tpl
+      if (tpl.sig.in.some((s) => s !== inShape) && JSON.stringify(tpl.calls).includes("sig.in[")) continue
+      const skel = tpl.calls.map((c) => c.shape).join("->")
+      const watermark = axisWatermarkOf(inShape, skel)
+      if (Number(rr?.seq ?? 0) <= watermark) continue
+      const canon = canonicalKey(tpl.sig, tpl.calls), gk = `${inShape}\0${skel}`
+      let g = axisGroups.get(gk)
+      if (!g) { g = { inShape, skel, allEps: new Set(), byCanon: new Map(), sampleTpls: new Map(), roots: new Set(), callStringsByRoot: new Map() }; axisGroups.set(gk, g) }
+      g.allEps.add(epKey); g.roots.add(rId)
+      const prevCs = g.callStringsByRoot.get(rId) ?? []
+      g.callStringsByRoot.set(rId, [...prevCs, ...callArgStringsOf([m])])
+      const cs = g.byCanon.get(canon) ?? new Set<string>(); cs.add(epKey); g.byCanon.set(canon, cs)
+      if (g.sampleTpls.size < 4 && !g.sampleTpls.has(canon)) g.sampleTpls.set(canon, tpl)
+    }
+  }
+  const axisEligible = [...axisGroups.values()]
+    .filter((g) => g.allEps.size >= 2 && Math.max(0, ...[...g.byCanon.values()].map((s) => s.size)) < 2 && (activeCountByIn.get(g.inShape) ?? 0) < MAX_ACTIVE_SCHEMAS_PER_INPUT)
+    .sort((a, b) => a.inShape.localeCompare(b.inShape) || b.skel.length - a.skel.length || a.skel.localeCompare(b.skel))
+  const coveredAxisSkels = new Set<string>()
+  for (const g of axisEligible) {
+    if ([...coveredAxisSkels].some((sup) => sup.startsWith(`${g.inShape}\0`) && sup.slice(g.inShape.length + 1).includes(g.skel))) continue
+    coveredAxisSkels.add(`${g.inShape}\0${g.skel}`)
+    const sample = [...g.sampleTpls.values()].map(callSummaryOf).join("; ").slice(0, 360)
+    const posRoots = [...g.roots].slice(0, 4)
+    const rawToksByRoot = new Map(posRoots.map((id) => [id, sharedInputCallTokens(rawInputStringsOf(fullById.get(id)), g.callStringsByRoot.get(id) ?? [])]))
+    const nonEmptyLists = [...rawToksByRoot.values()].filter((xs) => xs.length > 0)
+    const commonToks = new Set(nonEmptyLists.length >= 2 ? nonEmptyLists[0]!.filter((t) => nonEmptyLists.every((xs) => xs.includes(t))) : [])
+    const positive = posRoots.map((id) => {
+      const raw = rawToksByRoot.get(id) ?? []
+      const varying = posRoots.length >= 2 ? raw.filter((t) => !commonToks.has(t)) : raw
+      const toks = varying.length > 0 ? varying : raw
+      return {
+        root: id,
+        input: inputExcerptOf(fullById.get(id)),
+        skeleton: g.skel,
+        ...(toks.length > 0 ? { varying_tokens: toks } : {}),
+      }
+    })
+    const skelTools = new Set(g.skel.split("->"))
+    const rawNegs = (settledByInShape.get(g.inShape) ?? [])
+      .filter((e) => !g.allEps.has(e.epKey) && !e.skels.has(g.skel))
+      .map((e) => {
+        const shared = sharedInputCallTokens(rawInputStringsOf(fullById.get(e.rootId)), e.callStrings)
+        const epTools = new Set([...e.skels].flatMap((sk) => sk.split("->")))
+        const overlap = [...epTools].filter((t) => skelTools.has(t)).length
+        return { e, hasSharedParam: shared.length > 0 ? 1 : 0, overlap }
+      })
+      .sort((a, b) => a.hasSharedParam - b.hasSharedParam || a.overlap - b.overlap)
+    const filteredNegs = rawNegs.some((x) => x.hasSharedParam === 0) ? rawNegs.filter((x) => x.hasSharedParam === 0) : rawNegs
+    const negEntries = filteredNegs.slice(0, 2).map((x) => x.e)
+    const negative = negEntries.map((e) => ({ root: e.rootId, input: inputExcerptOf(fullById.get(e.rootId)), skeletons: [...e.skels].slice(0, 2) }))
+    superposedFindings.push({
+      shape: GAP_SHAPE,
+      gap_id: `topology:axis:${g.inShape}:${g.skel.slice(0, 48)}`,
+      status: "open",
+      walkable: true,
+      category: "topology_expansion",
+      severity: "medium",
+      goal_vector: { shape_schema: 1 },
+      input_refs: [...new Set([...posRoots, ...negEntries.map((e) => e.rootId)])],
+      contrast: { positive, negative },
+      summary: `Input shape "${g.inShape}" ran ${g.allEps.size} settled episodes sharing sub-chain skeleton "${g.skel}" with diverging literal arguments (${sample}). Coin ONE focused non-constitutional shape_schema with inputs: ["${g.inShape}"] and 1-2 flat optional scalar properties capturing the varying literal token from the input (see contrast.positive[*].varying_tokens) that parameterizes those call arguments: property values and examples MUST be exact substrings present verbatim in the input (never add suffixes, paths, or extensions absent from the input), and the shape is realized whenever that sub-task target appears in the input — even if a compound input also asks additional questions — and left unemitted only when no such target appears in the input.`,
+    })
+  }
+  for (const inShape of [...unparamByIn.keys()].sort((a, b) => a.localeCompare(b))) {
+    if (refinedInputs.has(inShape)) continue
+    const group = unparamByIn.get(inShape) ?? []
+    const hasMisfire = group.some((t) => Number(statsByTpl.get(t.id)?.beta ?? 1) > 1.2)
+    if (group.length < 2 && !hasMisfire) continue
+    const sample = group.slice(-4).map(callSummaryOf).join("; ").slice(0, 360)
+    superposedFindings.push({
+      shape: GAP_SHAPE,
+      gap_id: `topology:superposed:${inShape}`,
+      status: "open",
+      walkable: true,
+      category: "topology_expansion",
+      severity: "medium",
+      goal_vector: { shape_schema: 1 },
+      input_refs: group.slice(-4).map((t) => t.id),
+      summary: `Input shape "${inShape}" shows superposed work (${sample}). Coin ONE focused non-constitutional shape_schema with inputs: ["${inShape}"] and 1-2 flat optional scalar properties capturing the differentiating coordinate.`,
+    })
+  }
+  const failedSelsAll = new Set(fullPool.filter(debitedFailure).map((r) => String(r.selection_ref)))
+  for (const tpl of earnedTpls) {
+    const st = statsByTpl.get(tpl.id)
+    if (!st || st.from === "kind" || st.from === "none") continue
+    const a = Number(st.alpha ?? 1), b = Number(st.beta ?? 1), n = typeof st.n === "number" ? Number(st.n) : Math.max(0, a + b - 2)
+    if (!(a >= 2 && b >= 2 && n >= 3)) continue
+    const sigIn = (tpl.sig as { in?: unknown } | undefined)?.in
+    const firstIn = Array.isArray(sigIn) && sigIn.length > 0 ? String(sigIn[0] ?? "") : ""
+    const rootShape = targetToInput.get(firstIn) ?? firstIn
+    if (rootShape === "" || rootShape === "gap" || rootShape === "arm" || (activeCountByIn.get(rootShape) ?? 0) >= MAX_ACTIVE_SCHEMAS_PER_INPUT) continue
+    const tplSels = fullPool.filter((r) => r.shape === "selection" && r.a === `run/${tpl.id}` && typeof r.root === "string")
+    const posRoots = [...new Set(tplSels.filter((s) => !failedSelsAll.has(s.id)).map((s) => String(s.root)))].slice(0, 3)
+    const negRoots = [...new Set(tplSels.filter((s) => failedSelsAll.has(s.id)).map((s) => String(s.root)))].slice(0, 3)
+    const isCoinedInput = targetToInput.has(firstIn)
+    superposedFindings.push({
+      shape: GAP_SHAPE,
+      gap_id: `topology:superposed:${rootShape}:conflict-${tpl.id.slice(0, 8)}`,
+      status: "open",
+      walkable: true,
+      category: "topology_expansion",
+      severity: "medium",
+      goal_vector: { shape_schema: 1 },
+      input_refs: [...new Set([tpl.id, ...posRoots, ...negRoots])],
+      contrast: {
+        positive: posRoots.map((id) => ({ root: id, input: inputExcerptOf(fullById.get(id)) })),
+        negative: negRoots.map((id) => ({ root: id, input: inputExcerptOf(fullById.get(id)) })),
+      },
+      summary: `Template ${tpl.id} on "${firstIn}" is bimodal (alpha=${a.toFixed(1)}, beta=${b.toFixed(1)}). Coin ONE narrower non-constitutional shape_schema on inputs: ["${rootShape}"] separating contrast.positive from contrast.negative${isCoinedInput ? `, and set supersedes: "${firstIn}" if replacing the broad shape` : ""}.`,
+    })
+  }
+  for (const sch of activeDescSchemas) {
+    const target = String(sch.target ?? "")
+    const st = statsBySchema.get(target)
+    if (!st || st.from === "kind" || st.from === "none") continue
+    const a = Number(st.alpha ?? 1), b = Number(st.beta ?? 1), n = typeof st.n === "number" ? Number(st.n) : Math.max(0, a + b - 2)
+    if (!(a >= 2 && b >= 2 && n >= 3)) continue
+    const rootShape = targetToInput.get(target) ?? ""
+    if (rootShape === "" || rootShape === "gap" || rootShape === "arm" || (activeCountByIn.get(rootShape) ?? 0) >= MAX_ACTIVE_SCHEMAS_PER_INPUT) continue
+    const emittedRows = fullPool.filter((r) => r.role === "described" && r.shape === target && typeof r.root === "string")
+    const posRoots = [...new Set(emittedRows.filter((r) => !failedSelsAll.has(String(r.selection_ref))).map((r) => String(r.root)))].slice(0, 3)
+    const negRoots = [...new Set(emittedRows.filter((r) => failedSelsAll.has(String(r.selection_ref))).map((r) => String(r.root)))].slice(0, 3)
+    superposedFindings.push({
+      shape: GAP_SHAPE,
+      gap_id: `topology:superposed:${rootShape}:conflict-schema-${target.slice(0, 24)}`,
+      status: "open",
+      walkable: true,
+      category: "topology_expansion",
+      severity: "medium",
+      goal_vector: { shape_schema: 1 },
+      input_refs: [...new Set([sch.id, ...posRoots, ...negRoots])],
+      contrast: {
+        positive: posRoots.map((id) => ({ root: id, input: inputExcerptOf(fullById.get(id)) })),
+        negative: negRoots.map((id) => ({ root: id, input: inputExcerptOf(fullById.get(id)) })),
+      },
+      summary: `Coined shape_schema "${target}" on "${rootShape}" is bimodal (alpha=${a.toFixed(1)}, beta=${b.toFixed(1)}). Coin a narrower differentiating shape_schema on inputs: ["${rootShape}"] with supersedes: "${target}" that separates contrast.positive from contrast.negative.`,
+    })
+  }
   const reclaimSels = new Set(obsRows.filter((r) => hopHas(r, "walkTreesReclaim")).map((r) => String(r.selection_ref)))
   const opVerified = new Set(obsRows.filter((r) => r.shape === "gapObservation" && r.role === "detector" && r.operational_verified === true && r.after === "passed").map((r) => `${String(r.gap_id)}|${String([r.input_refs].flat()[0] ?? "")}`))
   const failedSels = new Set(rows.filter(debitedFailure).map((r) => String(r.selection_ref)))
@@ -116,6 +395,31 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
   let written = 0, closed = 0
   if (pointer.write !== false) {
     for (const [gid, g] of latestGap) {
+      if (gid.startsWith("topology:superposed:") || gid.startsWith("topology:axis:")) {
+        const isAxis = gid.startsWith("topology:axis:")
+        const rest = isAxis ? gid.slice(14) : gid.slice(20)
+        const cIdx = isAxis ? rest.indexOf(":") : rest.indexOf(":conflict-")
+        const inShape = cIdx >= 0 ? rest.slice(0, cIdx) : rest
+        const openEp = latestOpen.get(gid), epKey = openEp ? `${gid}|${openEp.id}` : ""
+        const axisSch = isAxis && openEp
+          ? activeDescSchemas.filter((s) => {
+              if (s.seq <= openEp.seq) return false
+              const sel = typeof s.selection_ref === "string" ? fullById.get(s.selection_ref) : undefined
+              if (!sel) return false
+              if (sel.root === openEp.id) return true
+              const rRow = typeof sel.root === "string" ? fullById.get(sel.root) : undefined
+              return rRow?.gap_id === gid
+            }).sort((a, b) => b.seq - a.seq)[0]
+          : undefined
+        const sch = isAxis && openEp ? axisSch : latestRefiningSchemaByIn.get(inShape)
+        const resolved = sch !== undefined && ((!isAxis && cIdx < 0) || !openEp || sch.seq > openEp.seq)
+        const opSel = openEp && resolved && typeof sch.selection_ref === "string" ? rows.find((s) => s.shape === "selection" && s.role === "walk" && s.id === sch.selection_ref && s.seq > openEp.seq && !failedSels.has(s.id)) : undefined
+        if (resolved) {
+          if (openEp && opSel && !opVerified.has(epKey) && await writeFn({ shape: "gapObservation", gap_id: gid, operational_verified: true, verified_selection_ref: opSel.id, before: "failed", after: "passed", coined_target: sch.target, input_refs: [openEp.id, opSel.id] }, WRITER, "detector")) { opVerified.add(epKey); written++ }
+          if (g.status === "open" && await writeFn({ ...stripMeta(g), status: "closed", closed_reason: "projection_schema_coined" }, WRITER, "detector")) { written++; closed++ }
+        }
+        continue
+      }
       if (wtScan && gid.startsWith("maintenance:walk-trees:")) {
         const pfx = gid.slice(23), cnt = wtScan.byPrefix.get(pfx) ?? 0, openEp = latestOpen.get(gid), epKey = openEp ? `${gid}|${openEp.id}` : ""
         const opSel = openEp ? rows.filter((s) => s.shape === "selection" && s.role === "walk" && s.seq > openEp.seq && (g.status === "open" || s.seq <= g.seq) && !failedSels.has(s.id) && reclaimSels.has(s.id) && (String(s.root) === openEp.id || [s.pool_refs, s.input_refs].flat().map(String).includes(openEp.id))).sort((a, b) => a.seq - b.seq).at(-1) : undefined
@@ -134,14 +438,13 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
       }
       if (g.status !== "open") continue
       const row = g.category === "self_check" ? { shape: GAP_SHAPE, gap_id: g.gap_id, status: "closed", walkable: false, category: "self_check", closed_reason: "retired_self_check_detector" }
-        : g.category === "posterior_drift" && !activeDrift.has(gid) && (hasSels || head - Number(g.seq ?? 0) >= 60) ? { shape: GAP_SHAPE, gap_id: g.gap_id, status: "closed", walkable: false, category: "posterior_drift", closed_reason: "cell_no_longer_repeating_in_window" }
-        : gid === "pull-sync-walk-trees-unreclaimed" && wtScan !== undefined && wtScan.total <= 50 ? { ...stripMeta(g), status: "closed", closed_reason: "walk_trees_reclaimed_below_threshold" }
         : (passObs.get(gid) ?? -1) > Number(g.seq ?? 0) ? { ...stripMeta(g), status: "closed", closed_reason: "counterfactual_gap_recheck_passed" }
-        : g.category === "code_soundness" && openSoundIds.has(gid) && stalledRoots.has(g.id) ? { ...stripMeta(g), status: "closed", closed_reason: "stalled_episode_reset" }
-        : g.category === "code_soundness" && soundness.scanned.has(String(g.repo ?? "")) && !openSoundIds.has(gid) && (lastLandSeq < 0 || head - lastLandSeq >= 80) && !((landSeqByRoot.get(g.id) ?? -1) > Number(g.seq ?? 0) && head - (landSeqByRoot.get(g.id) ?? 0) < 600) ? { ...stripMeta(g), status: "closed", closed_reason: "soundness_check_clean_on_head" } : undefined
-      if (row && await writeFn(row, WRITER, "detector")) { written++; closed++; if (row.closed_reason === "stalled_episode_reset") latestGap.set(gid, row as unknown as Row) }
+        : g.category === "code_soundness" ? { ...stripMeta(g), status: "closed", walkable: false, closed_reason: "retired_soundness_detector" }
+        : g.category === "posterior_drift" && !activeDrift.has(gid) && (hasSels || head - Number(g.seq ?? 0) >= 60) ? { shape: GAP_SHAPE, gap_id: g.gap_id, status: "closed", walkable: false, category: "posterior_drift", closed_reason: "cell_no_longer_repeating_in_window" }
+        : gid === "pull-sync-walk-trees-unreclaimed" && wtScan !== undefined && wtScan.total <= 50 ? { ...stripMeta(g), status: "closed", closed_reason: "walk_trees_reclaimed_below_threshold" } : undefined
+      if (row && await writeFn(row, WRITER, "detector")) { written++; closed++ }
     }
-    for (const g of [...gaps, ...soundness.findings, ...opFindings, ...gradFindings]) if (latestGap.get(String(g.gap_id))?.status !== "open" && await writeFn(g, WRITER, "detector")) written++
+    for (const g of [...gaps, ...opFindings, ...gradFindings, ...superposedFindings]) if (latestGap.get(String(g.gap_id))?.status !== "open" && await writeFn(g, WRITER, "detector")) written++
   }
-  return { shape: "posteriorDriftReport", ok: true, findings, gaps_count: gaps.length, soundness_count: soundness.findings.length, operational_count: opFindings.length, graduation_count: gradFindings.length, closed, written }
+  return { shape: "posteriorDriftReport", ok: true, findings, gaps_count: gaps.length, soundness_count: 0, operational_count: opFindings.length, graduation_count: gradFindings.length, topology_count: superposedFindings.length, closed, written }
 }

@@ -56,8 +56,9 @@ export const classesOf = (pool: Row[], ownRoots: Map<ClassKey, ReadonlySet<strin
     const body = typeof f.body === "string" ? f.body : JSON.stringify(f.body ?? "")
     const produce = String(sel?.a ?? "").startsWith("produce/") || h?.kind === "produce"
     const named = !produce && typeof f.class === "string" && f.class !== "" ? f.class : undefined
-    const signature = produce || named !== undefined ? "" : signatureOf(body, known)
-    const example = produce ? "" : body.slice(0, 500)
+    const normBody = produce ? body.replace(/\b\d+\s*(?:bytes|tokens)\b/g, "<n>") : body
+    const signature = named !== undefined ? "" : signatureOf(normBody, known)
+    const example = body.slice(0, 500)
     const fields = { kind: f.kind, refused: f.refused, blames: blamesOf(f), waits_for: f.waits_for } as Record<string, unknown>
     const s = (k: string) => typeof fields[k] === "string" ? String(fields[k]) : undefined
     const key = new Bun.CryptoHasher("sha256").update(JSON.stringify(named !== undefined
@@ -75,6 +76,7 @@ export const classesOf = (pool: Row[], ownRoots: Map<ClassKey, ReadonlySet<strin
   }
   for (const s of pool.filter((r) => r.shape === "selection" && r.seq > unusedAfter && useOf(r) === 0).sort((a, b) => a.seq - b.seq)) {
     const tool = String(s.a ?? "unknown")
+    if (tool === "run/ephemeral" || tool.startsWith("produce/")) continue
     const key = new Bun.CryptoHasher("sha256").update(JSON.stringify([UNUSED, tool])).digest("hex").slice(0, 24)
     const root = typeof s.root === "string" && s.root !== "" ? s.root : `move:${tool}`
     if (ownRoots.get(key)?.has(root) === true) continue

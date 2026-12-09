@@ -67,7 +67,7 @@ beforeAll(() => {
   writeFileSync(join(SUPER, "scripts", "git-hooks", ".gitleaks.toml"), 'title = "t"\n\n[extend]\nuseDefault = true\n');
   // The USER's protected list at the super base: a commit is judged against it (git-land.test.ts covers what it names).
   mkdirSync(join(SUPER, "scripts", "substrate"), { recursive: true });
-  writeFileSync(join(SUPER, "scripts", "substrate", "autonomy-scope.json"), JSON.stringify({ autonomyScope: { excluded_paths: ["scripts/substrate/"] } }) + "\n");
+  writeFileSync(join(SUPER, "scripts", "substrate", "autonomy-scope.json"), JSON.stringify({ autonomyScope: { excluded_paths: ["scripts/substrate/", "repos/locked-vessel/"] } }) + "\n");
   g(SUPER, "remote", "add", "origin", "https://example.invalid/super.git");
   commitAll(SUPER, "super base");
   const demo = join(CLONES, "demo");
@@ -76,6 +76,12 @@ beforeAll(() => {
   writeFileSync(join(demo, "a.txt"), "one\n");
   g(demo, "remote", "add", "origin", "https://example.invalid/demo.git");
   commitAll(demo, "demo base");
+  const locked = join(CLONES, "locked-vessel");
+  mkdirSync(locked, { recursive: true });
+  g(locked, "init", "-q", "-b", "dev");
+  writeFileSync(join(locked, "a.txt"), "locked\n");
+  g(locked, "remote", "add", "origin", "https://example.invalid/locked-vessel.git");
+  commitAll(locked, "locked base");
 });
 afterAll(() => {
   for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
@@ -94,6 +100,15 @@ describe("git_worktree", () => {
     expect(w.branch).toBe("dev");
     expect(g(w.cwd, "config", "--get", "remote.origin.url")).toBe("https://example.invalid/demo.git");
     expect(readFileSync(join(w.cwd, "a.txt"), "utf8")).toBe("one\n");
+  });
+
+  it("[MUST-FAIL] refuses to clone a vessel excluded in autonomy-scope.json without creating a worktree", async () => {
+    const trees = join(T, "trees");
+    const before = existsSync(trees) ? readdirSync(trees).length : 0;
+    const res = await makeWorktree("locked-vessel");
+    expect("error" in res).toBe(true);
+    if ("error" in res) expect(res.error).toContain("protected");
+    expect(existsSync(trees) ? readdirSync(trees).length : 0).toBe(before);
   });
 
   // records, stubbed as records answers: selections name their request (root, and the root in pool_refs, which is how
