@@ -36,17 +36,77 @@ export type SubChainMatch = {
   len: number
 }
 
+type PoolIndex = {
+  len: number
+  byId: Map<string, TraceRow>
+  failedCalls: Set<string>
+  endedByCall: Map<string, TraceRow>
+  ansByCall: Map<string, TraceRow>
+  hopsBySel: Map<string, TraceRow[]>
+  activeReqs: TraceRow[]
+  existingTplByKey: Map<string, TraceRow>
+  rejectedIds: Set<string>
+  extCons: Map<string, Array<{ seq: number; consumerCallId?: string }>>
+  usesTargets: Set<string>
+  selsByRef: Map<string, TraceRow[]>
+  rowsByRef: Map<string, TraceRow[]>
+  byTree: Map<string, TraceRow[]>
+}
+const poolIdxCache = new WeakMap<TraceRow[], PoolIndex>()
+const pushIdx = (m: Map<string, TraceRow[]>, k: string, r: TraceRow): void => {
+  if (k === "") return
+  const l = m.get(k)
+  if (l) l.push(r)
+  else m.set(k, [r])
+}
+const poolIndexOf = (pool: TraceRow[]): PoolIndex => {
+  const hit = poolIdxCache.get(pool)
+  if (hit !== undefined && hit.len === pool.length) return hit
+  const byId = new Map<string, TraceRow>(), failedCalls = new Set<string>(), endedByCall = new Map<string, TraceRow>(), ansByCall = new Map<string, TraceRow>()
+  const hopsBySel = new Map<string, TraceRow[]>(), reqMap = new Map<string, TraceRow>(), existingTplByKey = new Map<string, TraceRow>()
+  const rejectedIds = new Set<string>(), selsByRef = new Map<string, TraceRow[]>(), rowsByRef = new Map<string, TraceRow[]>(), byTree = new Map<string, TraceRow[]>()
+  for (const r of pool) {
+    byId.set(r.id, r)
+    if (r.shape === "outcome" && Number(r.r) === 0) for (const id of [r.input_refs ?? []].flat()) rejectedIds.add(String(id))
+    if (r.role === "walk") {
+      if (r.shape === "failure" && typeof r.call_id === "string") failedCalls.add(r.call_id)
+      else if (r.shape === "hop" && r.phase === "ended" && typeof r.call_id === "string") endedByCall.set(r.call_id, r)
+      else if (r.shape === "hop" && r.phase === "started" && (r.kind === "call" || r.kind === "run") && typeof r.selection_ref === "string") pushIdx(hopsBySel, r.selection_ref, r)
+      else if (!BOOKKEEPING.has(r.shape) && typeof r.call_id === "string") ansByCall.set(r.call_id, r)
+      if (r.shape === "selection") {
+        const refs = new Set<string>([...(typeof r.root === "string" ? [r.root] : []), ...[r.pool_refs ?? [], r.input_refs ?? []].flat().map(String)])
+        for (const k of refs) pushIdx(selsByRef, k, r)
+      }
+    }
+    if (r.shape === "requires" && r.role === "owner" && typeof r.for === "string" && typeof r.needs === "string") {
+      const k = `${r.for}|${r.needs}`, prev = reqMap.get(k)
+      if (!prev || r.seq >= prev.seq) reqMap.set(k, r)
+    }
+    if (r.shape === "activity_template" && r.retired !== true && r.sig !== undefined && Array.isArray(r.calls) && r.calls.length >= 1) {
+      existingTplByKey.set(canonicalKey(r.sig, r.calls), r)
+    }
+    if (typeof r.tree === "string" && !isVerdictRow(r)) pushIdx(byTree, r.tree, r)
+    const rRefs = new Set<string>([...(typeof r.root === "string" ? [r.root] : []), ...(typeof r.selection_ref === "string" ? [r.selection_ref] : []), ...[r.input_refs ?? [], r.pool_refs ?? []].flat().map(String)])
+    for (const k of rRefs) pushIdx(rowsByRef, k, r)
+  }
+  const usesTargets = new Set<string>()
+  for (const r of pool) if (r.role === "described" && !rejectedIds.has(r.id) && r.uses !== undefined) for (const u of [r.uses].flat()) usesTargets.add(String(u))
+  const activeReqs = [...reqMap.values()].filter((r) => r.retired !== true)
+  const extCons = externalConsumersOf(pool)
+  const idx: PoolIndex = { len: pool.length, byId, failedCalls, endedByCall, ansByCall, hopsBySel, activeReqs, existingTplByKey, rejectedIds, extCons, usesTargets, selsByRef, rowsByRef, byTree }
+  poolIdxCache.set(pool, idx)
+  return idx
+}
+
 const extractEpisodeSegments = (
   pool: TraceRow[],
   rootId: string,
   opts?: { requireExternalConsumption?: boolean; includeSubSlices?: boolean; allowUnboundSingleForAxis?: boolean },
 ): SubChainMatch[] => {
-  const byId = new Map(pool.map((r) => [r.id, r])), rootRow = byId.get(rootId)
-  const mineSels = pool.filter((r) => r.shape === "selection" && r.role === "walk" && (String(r.root) === rootId || [r.pool_refs, r.input_refs].flat().map(String).includes(rootId))).sort((a, b) => a.seq - b.seq)
+  const pIdx = poolIndexOf(pool), { byId, failedCalls, endedByCall, ansByCall, hopsBySel, activeReqs, existingTplByKey, extCons, usesTargets } = pIdx
+  const rootRow = byId.get(rootId)
+  const mineSels = [...new Map((pIdx.selsByRef.get(rootId) ?? []).map((s) => [s.id, s])).values()].sort((a, b) => a.seq - b.seq)
   const mine = new Set(mineSels.map((r) => r.id))
-  const failedCalls = new Set(pool.filter((r) => r.shape === "failure" && r.role === "walk" && typeof r.call_id === "string").map((r) => String(r.call_id)))
-  const endedByCall = new Map(pool.filter((r) => r.shape === "hop" && r.role === "walk" && r.phase === "ended" && typeof r.call_id === "string").map((r) => [String(r.call_id), r]))
-  const ansByCall = new Map(pool.filter((r) => r.role === "walk" && !BOOKKEEPING.has(r.shape) && typeof r.call_id === "string").map((r) => [String(r.call_id), r]))
   const argsOf = (h: TraceRow): Record<string, unknown> => {
     if (typeof h.args === "object" && h.args !== null && !Array.isArray(h.args)) return Object.fromEntries(Object.entries(h.args as Record<string, unknown>).filter(([k]) => !STRIP_KEYS.has(k)))
     const sel = byId.get(String(h.selection_ref)), req = sel && typeof sel.from === "string" ? byId.get(sel.from) : undefined, ptr = req?.pointer
@@ -56,8 +116,6 @@ const extractEpisodeSegments = (
   }
   const boundRefsOf = (h: TraceRow): string[] => [h.bound ?? []].flat().map((b) => String((b as { from?: unknown } | null)?.from ?? "")).filter(Boolean)
   type Step = { seq: number; selId: string; callId: string; ansId?: string; allCallIds: string[]; allAnsIds: string[]; boundRefs: string[]; shape: string; rawArgs: Record<string, unknown>; out: Record<string, unknown>; outShapes: string[]; coveredKeys?: Set<string> }
-  const hopsBySel = new Map<string, TraceRow[]>()
-  for (const h of pool) if (h.shape === "hop" && h.role === "walk" && h.phase === "started" && (h.kind === "call" || h.kind === "run") && mine.has(String(h.selection_ref))) { const sid = String(h.selection_ref), l = hopsBySel.get(sid); if (l) l.push(h); else hopsBySel.set(sid, [h]) }
   const steps: Step[] = []
   const outShapeOf = (h: TraceRow): string | undefined => { const cid = String(h.call_id), endH = endedByCall.get(cid), ans = ansByCall.get(cid), endOut = typeof endH?.output === "object" && endH.output !== null && !Array.isArray(endH.output) ? (endH.output as Record<string, unknown>) : {}; return typeof ans?.shape === "string" ? ans.shape : typeof endOut.shape === "string" ? String(endOut.shape) : undefined }
   for (const sel of mineSels) {
@@ -163,22 +221,23 @@ const extractEpisodeSegments = (
       }
       return [k, b]
     }))
-  const epIds = new Set<string>([rootId, ...mine, ...pool.filter((r) => isEpRow(r, rootId, mine)).map((r) => r.id)])
-  const isEpVerdict = (r: TraceRow): boolean => isVerdictRow(r) && (mine.has(String(r.selection_ref)) || [r.root, r.input_refs, r.pool_refs].flat().map(String).some((id) => epIds.has(id)))
-  const activeReqs = [...new Map(pool.filter((r) => r.shape === "requires" && r.role === "owner" && typeof r.for === "string" && typeof r.needs === "string").sort((a, b) => a.seq - b.seq).map((r) => [`${String(r.for)}|${String(r.needs)}`, r])).values()].filter((r) => r.retired !== true)
-  const existingTplByKey = new Map<string, TraceRow>()
-  for (const r of pool) {
-    if (r.shape === "activity_template" && r.retired !== true && r.sig !== undefined && Array.isArray(r.calls) && r.calls.length >= 1) {
-      existingTplByKey.set(canonicalKey(r.sig, r.calls), r)
-    }
-  }
+  const epRowMap = new Map<string, TraceRow>()
+  if (rootRow) epRowMap.set(rootRow.id, rootRow)
+  for (const r of pIdx.rowsByRef.get(rootId) ?? []) epRowMap.set(r.id, r)
+  for (const sid of mine) { const s = byId.get(sid); if (s) epRowMap.set(s.id, s); for (const r of pIdx.rowsByRef.get(sid) ?? []) epRowMap.set(r.id, r) }
+  const epRows = [...epRowMap.values()].sort((a, b) => a.seq - b.seq)
+  const epIds = new Set<string>([rootId, ...mine, ...epRows.map((r) => r.id)])
+  const epVerdictsMap = new Map<string, TraceRow>()
+  for (const eid of epIds) for (const r of pIdx.rowsByRef.get(eid) ?? []) if (isVerdictRow(r)) epVerdictsMap.set(r.id, r)
+  for (const r of epRows) if (isVerdictRow(r)) epVerdictsMap.set(r.id, r)
+  const epVerdicts = [...epVerdictsMap.values()].sort((a, b) => a.seq - b.seq)
   const segments: Step[][] = []; let seg: Step[] = [], segSlotRowIds = new Map<string, string>()
   const flush = () => { if (seg.length >= 1) segments.push(seg); seg = []; segSlotRowIds = new Map() }
   for (const cur of steps) {
-    if (seg.length > 0 && pool.some((r) => r.seq > seg.at(-1)!.seq && r.seq < cur.seq && isEpVerdict(r))) flush()
+    if (seg.length > 0 && epVerdicts.some((r) => r.seq > seg.at(-1)!.seq && r.seq < cur.seq)) flush()
     const checkStep = (prev: Step[], curSlots: Map<string, string>): { bad: boolean; switched: boolean; nextSlots: Map<string, string> } => {
       if (cur.shape === "activity_template") return { bad: false, switched: false, nextSlots: curSlots }
-      const ctxRows = precedingContextRows(pool, mine, rootRow, rootId, (prev[0] ?? cur).seq)
+      const ctxRows = precedingContextRows(epRows, mine, rootRow, rootId, (prev[0] ?? cur).seq)
       const seenSlots = new Map(curSlots); let switched = false
       const bound = bindStepArgs(cur, prev, ctxRows, (sh, _f, rid) => {
         const locked = seenSlots.get(sh)
@@ -198,15 +257,13 @@ const extractEpisodeSegments = (
     else { seg.push(cur); segSlotRowIds = chk.nextSlots }
   }
   flush()
-  const rejectedIds = new Set(pool.filter((r) => r.shape === "outcome" && Number(r.r) === 0).flatMap((r) => [r.input_refs ?? []].flat().map(String)))
-  const extCons = externalConsumersOf(pool)
 
   const compileSliceRaw = (g: Step[], allowUnboundSingle = false): CompiledTemplate | undefined => {
     if (g.length === 0 || (g.length === 1 && g[0]!.shape === "activity_template")) return undefined
     const sigIn: string[] = [], slotRowIds = new Map<number, string>(), calls: Array<{ shape: string; pointer: Record<string, unknown> }> = [], sigOut: string[] = []
-    const prevVerdict = pool.filter((r) => isEpVerdict(r) && r.seq < g[0]!.seq).sort((a, b) => a.seq - b.seq).at(-1)
-    const prefIds = new Set<string>([...[prevVerdict?.input_refs ?? []].flat().map(String), ...(typeof prevVerdict?.tree === "string" ? pool.filter((r) => r.seq < g[0]!.seq && r.tree === prevVerdict.tree && !isVerdictRow(r)).map((r) => r.id) : [])])
-    const ctxRows = precedingContextRows(pool, mine, rootRow, rootId, g[0]!.seq, prefIds)
+    const prevVerdict = epVerdicts.filter((r) => r.seq < g[0]!.seq).at(-1)
+    const prefIds = new Set<string>([...[prevVerdict?.input_refs ?? []].flat().map(String), ...(typeof prevVerdict?.tree === "string" ? (pIdx.byTree.get(prevVerdict.tree) ?? []).filter((r) => r.seq < g[0]!.seq).map((r) => r.id) : [])])
+    const ctxRows = precedingContextRows(epRows, mine, rootRow, rootId, g[0]!.seq, prefIds)
     const sigIdx = (shape: string, rowId?: string): number => {
       let idx = sigIn.indexOf(shape)
       if (idx < 0) { sigIn.push(shape); idx = sigIn.length - 1 }
@@ -230,7 +287,7 @@ const extractEpisodeSegments = (
       for (const os of g[i]!.outShapes) if (!ROOT_GATES.has(os) && !sigOut.includes(os)) sigOut.push(os)
     }
     if (!bad) {
-      for (const st of g) for (const req of activeReqs) if (String(req.for) === st.shape && !sigIn.includes(String(req.needs)) && pool.some((r) => r.shape === String(req.needs) && r.seq < st.seq && isEpRow(r, rootId, mine))) sigIn.push(String(req.needs))
+      for (const st of g) for (const req of activeReqs) if (String(req.for) === st.shape && !sigIn.includes(String(req.needs)) && epRows.some((r) => r.shape === String(req.needs) && r.seq < st.seq)) sigIn.push(String(req.needs))
       if (prevVerdict !== undefined && prevVerdict.r === 1 && !sigIn.includes(prevVerdict.shape)) sigIn.push(prevVerdict.shape)
       if (sigIn.length === 0 && typeof rootRow?.shape === "string" && rootRow.shape !== "" && !BOOKKEEPING.has(rootRow.shape)) sigIn.push(rootRow.shape)
     }
@@ -322,7 +379,7 @@ const extractEpisodeSegments = (
       if (targets.some((tid) => (extCons.get(tid) ?? []).some((c) => c.seq > st.seq && (c.consumerCallId === undefined || !segCallIds.has(c.consumerCallId))))) sinkIdxs.push(idx)
     })
     if (opts?.requireExternalConsumption === true && sinkIdxs.length === 0) continue
-    const hasUsesSink = pool.some((r) => r.role === "described" && !rejectedIds.has(r.id) && [r.uses ?? []].flat().some((u) => deduped.some((st) => st.allAnsIds.includes(String(u)) || st.allCallIds.includes(String(u)))))
+    const hasUsesSink = deduped.some((st) => st.allAnsIds.some((id) => usesTargets.has(id)) || st.allCallIds.some((id) => usesTargets.has(id)))
     let g = deduped
     if (hasUsesSink && sinkIdxs.length > 0) {
       const keep = new Set<number>(sinkIdxs)
@@ -433,7 +490,7 @@ const externalConsumersOf = (pool: TraceRow[]): Map<string, Array<{ consumerCall
   return out
 }
 export const closedEpisodes = (pool: TraceRow[]): Map<string, string> => {
-  const byId = new Map(pool.map((r) => [r.id, r])), out = new Map<string, string>(), epFirst = new Map<string, string>(), epKey = new Map<string, string>()
+  const pIdx = poolIndexOf(pool), byId = pIdx.byId, out = new Map<string, string>(), epFirst = new Map<string, string>(), epKey = new Map<string, string>()
   const detGaps = pool.filter((x) => x.shape === "gap" && x.role === "detector" && x.gap_id !== undefined).sort((a, b) => a.seq - b.seq)
   const latestByGap = new Map<string, TraceRow>(), epOpens = new Map<string, TraceRow[]>()
   for (const r of detGaps) {
@@ -442,9 +499,9 @@ export const closedEpisodes = (pool: TraceRow[]): Map<string, string> => {
     else {
       const first = epFirst.get(gid)
       if (first !== undefined) {
-        const ek = `gap:${gid}:${first}`, opens = epOpens.get(ek) ?? [], openFirstSeq = opens[0]?.seq ?? Infinity, openIds = new Set(opens.map((o) => o.id))
+        const ek = `gap:${gid}:${first}`, opens = epOpens.get(ek) ?? [], openFirstSeq = opens[0]?.seq ?? Infinity
         const cr = typeof r.closed_reason === "string" ? r.closed_reason : ""
-        const hadWalk = pool.some((s) => s.shape === "selection" && s.role === "walk" && s.seq > openFirstSeq && s.seq < r.seq && (openIds.has(String(s.root)) || [s.pool_refs, s.input_refs].flat().map(String).some((id) => openIds.has(id))))
+        const hadWalk = opens.some((o) => (pIdx.selsByRef.get(o.id) ?? []).some((s) => s.seq > openFirstSeq && s.seq < r.seq))
         if (r.status === "closed" && hadWalk && cr !== "operational_episode_reset" && !cr.startsWith("retired_")) {
           // Recorded provisionally; pruned below if this gap_id later reopened
           for (const g of opens) out.set(g.id, ek)

@@ -1095,4 +1095,33 @@ describe("A3 trace_compile deterministic sub-chain compiler", () => {
     }, { write: async () => true })
     expect(tcConst.written).toBe(0)
   })
+
+  test("[MUST-FAIL] posteriorDriftCheck never re-opens graduation:<tpl> after counterfactual_gap_recheck_passed even when gapObservation ages past from4k", async () => {
+    const tpl = { shape: "activity_template", id: "tpl-grad-noreopen-1234", seq: 2, role: "walk", own_stats: { n: 10, alpha: 10, beta: 1, from: "cell" } }
+    const gid = `graduation:${tpl.id.slice(0, 16)}`
+
+    // 1. Opens once
+    const w1: Array<Record<string, unknown>> = []
+    const r1 = await posteriorDriftCheck({ rows: [tpl] }, { write: async (r) => { w1.push(r); return true } })
+    expect(r1.graduation_count).toBe(1)
+    expect(w1.some((g) => g.gap_id === gid && g.status === "open")).toBe(true)
+
+    // 2. Closes on passing gapObservation without re-opening in the same sweep
+    const openGap = { shape: "gap", id: "g-open-1", seq: 10, role: "detector", gap_id: gid, status: "open", category: "resolver_graduation", template_ref: tpl.id }
+    const passObs = { shape: "gapObservation", id: "obs-pass-1", seq: 20, role: "walk", gap_id: gid, before: "failed", after: "passed", on_branch: true, range_is_walks: true, check_files_untouched: true }
+    const w2: Array<Record<string, unknown>> = []
+    const r2 = await posteriorDriftCheck({ rows: [tpl, openGap, passObs] }, { write: async (r) => { w2.push(r); return true } })
+    expect(r2.closed).toBe(1)
+    expect(r2.graduation_count).toBe(0)
+    expect(w2.some((g) => g.gap_id === gid && g.status === "closed" && g.closed_reason === "counterfactual_gap_recheck_passed")).toBe(true)
+    expect(w2.some((g) => g.gap_id === gid && g.status === "open")).toBe(false)
+
+    // 3. Stays closed on later sweeps even when gapObservation has aged out (> 4000 rows later)
+    const closedGap = { shape: "gap", id: "g-closed-1", seq: 25, role: "detector", gap_id: gid, status: "closed", category: "resolver_graduation", closed_reason: "counterfactual_gap_recheck_passed", template_ref: tpl.id }
+    const w3: Array<Record<string, unknown>> = []
+    const r3 = await posteriorDriftCheck({ rows: [tpl, openGap, closedGap] }, { write: async (r) => { w3.push(r); return true } })
+    expect(r3.graduation_count).toBe(0)
+    expect(r3.written).toBe(0)
+    expect(w3.length).toBe(0)
+  })
 })

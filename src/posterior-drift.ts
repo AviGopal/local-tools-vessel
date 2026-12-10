@@ -115,7 +115,8 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
       if (st) statsByTpl.set(tpl.id, st)
       if (!st || st.from === "kind" || st.from === "none") return
       const a = Number(st.alpha ?? 1), b = Number(st.beta ?? 1), n = typeof st.n === "number" ? Number(st.n) : Math.max(0, a + b - 2)
-      if (n >= 8 && a / (a + b) >= 0.85) gradFindings.push({ shape: GAP_SHAPE, gap_id: `graduation:${tpl.id.slice(0, 16)}`, status: "open", walkable: true, category: "resolver_graduation", severity: "low", template_ref: tpl.id, summary: `Compiled activity_template ${tpl.id} reached n=${n.toFixed(0)} and mean=${(a / (a + b)).toFixed(2)} (>= 0.85); graduate into a deterministic resolver.` })
+      const gid = `graduation:${tpl.id.slice(0, 16)}`, prevG = latestGap.get(gid)
+      if (n >= 8 && a / (a + b) >= 0.85 && prevG?.closed_reason !== "counterfactual_gap_recheck_passed" && (passObs.get(gid) ?? -1) <= Number(prevG?.seq ?? -1)) gradFindings.push({ shape: GAP_SHAPE, gap_id: gid, status: "open", walkable: true, category: "resolver_graduation", severity: "low", template_ref: tpl.id, summary: `Compiled activity_template ${tpl.id} reached n=${n.toFixed(0)} and mean=${(a / (a + b)).toFixed(2)} (>= 0.85); graduate into a deterministic resolver.` })
     })
     activeDescSchemas.forEach((sch, j) => {
       const st = (sch.own_stats as { n?: number; alpha?: number; beta?: number; from?: string } | undefined) ?? posts?.[earnedTpls.length + j]
