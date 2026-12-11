@@ -20,7 +20,7 @@ const RESERVED_OPEN_TARGETS = new Set<string>([
   ...Object.keys(SHAPE_INPUTS), ...Object.values(SHAPE_ANSWERS),
 ])
 const NON_PROJECTABLE_INPUTS = new Set<string>([...RESERVED_OPEN_TARGETS, "cwd", "event_ref", "string", "number", "integer", "boolean", "object", "array", "null", "undefined", "pool", "repo", "evidence_refs", "commit_message"].filter((x) => x !== "world_changed"))
-const OPEN_TARGET_RE = /^[a-z][a-z0-9_]{2,63}$/, OPEN_INPUT_RE = /^[A-Za-z][A-Za-z0-9_-]{1,63}$/, HEX_ID_RE = /^[0-9a-f]{16,}$/i
+const OPEN_TARGET_RE = /^[a-z][a-z0-9_]{2,63}$/, OPEN_INPUT_RE = /^[A-Za-z][A-Za-z0-9_-]{1,63}$/, HEX_ID_RE = /^[0-9a-f]{16,}$/i, SYNTH_BENCH_RE = /^(?:wh|z)_[0-9a-f]{8}_/
 export const isValidOpenTarget = (t: string): boolean => OPEN_TARGET_RE.test(t) && !RESERVED_OPEN_TARGETS.has(t)
 export const isProjectableInputShape = (sh: string): boolean => OPEN_INPUT_RE.test(sh) && !HEX_ID_RE.test(sh) && !NON_PROJECTABLE_INPUTS.has(sh)
 const isCleanTplForTopology = (t: Row): boolean => {
@@ -118,6 +118,24 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
       targetToInput.set(tgt, sh)
     }
   }
+  const latestSchemaAll = new Map<string, Row>()
+  for (const s of schemaRows.filter((x) => typeof x.target === "string" && x.target !== "").sort((a, b) => a.seq - b.seq)) {
+    latestSchemaAll.set(`${String(s.target)}|${String(s.variant ?? "")}`, s)
+  }
+  const retiredSchemaTargets = new Set<string>([...latestSchemaAll.values()].filter((s) => s.retired === true).map((s) => String(s.target)))
+  const tplById = new Map(tplRows.map((t) => [t.id, t]))
+  const isGraduatableTpl = (tpl: Row): boolean => {
+    if (tpl.role !== "walk" || tpl.retired === true) return false
+    const sigIn = (tpl.sig as { in?: unknown } | undefined)?.in
+    if (Array.isArray(sigIn)) {
+      if (sigIn.length === 0 || sigIn.some((s) => typeof s !== "string" || SYNTH_BENCH_RE.test(s) || retiredSchemaTargets.has(s) || (s !== "gap" && !isProjectableInputShape(s)))) return false
+    }
+    if (Array.isArray(tpl.calls)) {
+      const cs = tpl.calls as Array<{ shape?: unknown }>
+      if (cs.length === 0 || cs.some((c) => typeof c?.shape !== "string" || SYNTH_BENCH_RE.test(c.shape) || retiredSchemaTargets.has(c.shape) || !(c.shape === "activity_template" || c.shape in SHAPE_INPUTS || c.shape === "record_read" || c.shape === "record_summary"))) return false
+    }
+    return true
+  }
   const gradFindings: Array<Record<string, unknown>> = [], superposedFindings: Array<Record<string, unknown>> = []
   const earnedTpls = tplRows.filter((t) => (t.role === "walk" || t.role === "described") && t.retired !== true && !scheduledTpls.has(t.id))
   const statsByTpl = new Map<string, { n?: number; alpha?: number; beta?: number; from?: string }>()
@@ -136,7 +154,7 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
     earnedTpls.forEach((tpl, i) => {
       const st = (tpl.own_stats as { n?: number; alpha?: number; beta?: number; from?: string } | undefined) ?? posts?.[i]
       if (st) statsByTpl.set(tpl.id, st)
-      if (!st || st.from === "kind" || st.from === "none") return
+      if (!st || st.from === "kind" || st.from === "none" || !isGraduatableTpl(tpl)) return
       const a = Number(st.alpha ?? 1), b = Number(st.beta ?? 1), n = typeof st.n === "number" ? Number(st.n) : Math.max(0, a + b - 2)
       const gid = `graduation:${tpl.id.slice(0, 16)}`, prevG = latestGap.get(gid)
       if (n >= 8 && a / (a + b) >= 0.85 && prevG?.closed_reason !== "counterfactual_gap_recheck_passed" && (passObs.get(gid) ?? -1) <= Number(prevG?.seq ?? -1)) gradFindings.push({ shape: GAP_SHAPE, gap_id: gid, status: "open", walkable: true, category: "resolver_graduation", severity: "low", template_ref: tpl.id, summary: `Compiled activity_template ${tpl.id} reached n=${n.toFixed(0)} and mean=${(a / (a + b)).toFixed(2)} (>= 0.85); graduate into a deterministic resolver.` })
@@ -466,9 +484,17 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
         continue
       }
       if (g.status !== "open") continue
+      if (g.category === "authority_widening" && g.walkable === undefined) {
+        if (await writeFn({ ...stripMeta(g), walkable: false }, WRITER, "detector")) written++
+        continue
+      }
+      const gradTpl = gid.startsWith("graduation:") && typeof g.template_ref === "string" ? tplById.get(g.template_ref) : undefined
       const row = g.category === "self_check" ? { shape: GAP_SHAPE, gap_id: g.gap_id, status: "closed", walkable: false, category: "self_check", closed_reason: "retired_self_check_detector" }
         : (passObs.get(gid) ?? -1) > Number(g.seq ?? 0) ? { ...stripMeta(g), status: "closed", closed_reason: "counterfactual_gap_recheck_passed" }
         : g.category === "code_soundness" ? { ...stripMeta(g), status: "closed", walkable: false, closed_reason: "retired_soundness_detector" }
+        : gid.startsWith("graduation:") && (!gradTpl || !isGraduatableTpl(gradTpl)) ? { ...stripMeta(g), status: "closed", walkable: false, closed_reason: "unserved_or_retired_template" }
+        : g.category === "failing_test" && typeof g.summary === "string" && g.summary.startsWith("Not checkable here:") ? { ...stripMeta(g), status: "closed", walkable: false, closed_reason: "check_not_runnable" }
+        : gid.startsWith("pull-sync-runtime-behind-clone-") ? { ...stripMeta(g), status: "closed", walkable: false, closed_reason: "superseded_by_pull_sync_convergence" }
         : g.category === "posterior_drift" && !activeDrift.has(gid) && (hasSels || head - Number(g.seq ?? 0) >= 60) ? { shape: GAP_SHAPE, gap_id: g.gap_id, status: "closed", walkable: false, category: "posterior_drift", closed_reason: "cell_no_longer_repeating_in_window" }
         : gid === "pull-sync-walk-trees-unreclaimed" && wtScan !== undefined && wtScan.total <= 50 ? { ...stripMeta(g), status: "closed", closed_reason: "walk_trees_reclaimed_below_threshold" } : undefined
       if (row && await writeFn(row, WRITER, "detector")) { written++; closed++ }

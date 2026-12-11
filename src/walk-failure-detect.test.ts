@@ -450,4 +450,29 @@ describe("Walkable unserved capability lifecycle", () => {
     expect(r4.classes.find((c) => c.gap_id === g1!.gap_id)?.action).toBe("closed");
     expect(gapRows().filter((g) => g.gap_id === g1!.gap_id).at(-1)?.status).toBe("closed");
   });
+
+  it("[MUST-FAIL] closes retired synthetic wh_/z_ walk-failure gaps immediately and closes abandoned unexercised gaps at >= 10x quiet_rows", async () => {
+    rule({ min_count: 2, min_roots: 2, window_rows: 100, quiet_rows: 10 });
+    // Pre-existing open synthetic wh_ gap
+    rows.push({
+      id: "g-wh-1", seq: ++head, shape: "gap", role: "detector", writer: WRITER,
+      gap_id: "walk-failure:wh_463405b5_step1|request|400|bad", status: "open", walkable: true,
+      tool: "wh_463405b5_step1", kind: "call", count: 3, root_count: 2, last_seq: 1,
+    });
+    // Real tool failure that goes unexercised for >= 10x quiet_rows
+    missing("r1", "/trees/a");
+    missing("r2", "/trees/b");
+    const r1 = await report();
+    expect(r1.classes.find((c) => c.tool === "wh_463405b5_step1")?.action).toBe("closed");
+    expect(gapRows().find((g) => g.tool === "wh_463405b5_step1" && g.status === "closed")?.closed_reason).toBe("tool_retired");
+    const realGap = gapRows().find((g) => g.tool === "git_diff" && g.status === "open");
+    expect(realGap).toBeDefined();
+
+    filler(105);
+    const r2 = await report();
+    expect(r2.classes.find((c) => c.gap_id === realGap!.gap_id)?.action).toBe("closed");
+    const closedReal = gapRows().filter((g) => g.gap_id === realGap!.gap_id).at(-1);
+    expect(closedReal?.status).toBe("closed");
+    expect(String(closedReal?.closed_reason)).toContain("10x quiet_rows");
+  });
 });

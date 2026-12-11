@@ -63,10 +63,20 @@ export const detect = async (): Promise<Report> => {
   const fromIds = [...new Set(pool.filter((r) => r.shape === "selection" && typeof r.from === "string").map((r) => String(r.from)))];
   const asked = fromIds.length === 0 ? [] : await read({ ids: fromIds });
   if (!Array.isArray(asked)) return asked;
-  const [gaps, cwRows, capObs] = await Promise.all([read({ shape: "gap" }), read({ shape: "change_wanted" }), read({ shape: "capabilityObservation" })]);
+  const [gaps, cwRows, capObs, schemaRows] = await Promise.all([read({ shape: "gap" }), read({ shape: "change_wanted" }), read({ shape: "capabilityObservation" }), read({ shape: "shape_schema" })]);
   if (!Array.isArray(gaps)) return gaps;
   if (!Array.isArray(cwRows)) return cwRows;
   const servedRows = Array.isArray(capObs) ? capObs : [];
+  const SYNTH_BENCH_RE = /^(?:wh|z)_[0-9a-f]{8}_/;
+  const latestSchemas = new Map<string, Row>();
+  for (const s of (Array.isArray(schemaRows) ? schemaRows : []).filter((x) => typeof x.target === "string" && x.target !== "").sort((a, b) => a.seq - b.seq)) {
+    latestSchemas.set(`${String(s.target)}|${String(s.variant ?? "")}`, s);
+  }
+  const retiredTargets = new Set([...latestSchemas.values()].filter((s) => s.retired === true).map((s) => String(s.target)));
+  const isRetiredMove = (tool: string): boolean => {
+    const clean = tool.replace(/^(?:call|produce|run)\//, "").split("/")[0] ?? tool;
+    return SYNTH_BENCH_RE.test(clean) || retiredTargets.has(clean);
+  };
   const latestByGapId = new Map<string, Row>();
   for (const g of [...gaps].sort((a, b) => a.seq - b.seq)) if (typeof g.gap_id === "string" && g.gap_id !== "") latestByGapId.set(g.gap_id, g);
   const openRootIds = new Set([...latestByGapId.values()].filter((g) => g.status === "open" && typeof g.id === "string").map((g) => String(g.id)));
@@ -101,6 +111,7 @@ export const detect = async (): Promise<Report> => {
   const seen = new Set<string>();
   for (const k of recent) {
     const gap_id = GAP_PREFIX + k.key;
+    if (isRetiredMove(k.tool)) continue;
     if (at - k.last_seq >= rule.quiet_rows && latest.get(gap_id)?.status === "open" && !activeRepair(gap_id)) continue;
     seen.add(gap_id);
     const prev = latest.get(gap_id), due = k.failures.length >= rule.min_count && k.roots.length >= rule.min_roots;
@@ -133,6 +144,12 @@ export const detect = async (): Promise<Report> => {
       continue;
     }
     const filed: Filed = { gap_id, class: key, tool: String(g.tool), count: Number(g.count ?? 0), roots: Number(g.root_count ?? 0), walkable: g.walkable !== false, action: "unchanged" };
+    if (isRetiredMove(String(g.tool ?? "")) || (typeof g.unserved === "string" && isRetiredMove(g.unserved))) {
+      filed.action = "closed";
+      await put({ ...stripMeta(g), status: "closed", walkable: false, closed_reason: "tool_retired", head: at });
+      out.push(filed);
+      continue;
+    }
     if (isWalkableCap) {
       if (capServed) {
         filed.action = "closed";
@@ -148,6 +165,9 @@ export const detect = async (): Promise<Report> => {
       if (exercised(asRead, tool, last)) {
         filed.action = "closed";
         await put({ ...stripMeta(g), status: "closed", closed_reason: `no failure of this class for ${at - last} rows, and its tool was called since without it`, head: at });
+      } else if (at - last >= rule.quiet_rows * 10) {
+        filed.action = "closed";
+        await put({ ...stripMeta(g), status: "closed", walkable: false, closed_reason: `no failure of this class for ${at - last} rows (>= 10x quiet_rows, abandoned)`, head: at });
       } else filed.action = "quiet_unexercised";
     }
     out.push(filed);

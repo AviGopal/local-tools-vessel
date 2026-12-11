@@ -1149,4 +1149,29 @@ describe("A3 trace_compile deterministic sub-chain compiler", () => {
     expect(written.filter((r) => r.status === "closed" && r.closed_reason === "invalid_topology_input").length).toBe(5)
     expect(written.some((r) => r.status === "open" && String(r.gap_id ?? "").startsWith("topology:"))).toBe(false)
   })
+
+  test("[MUST-FAIL] posteriorDriftCheck closes synthetic graduation, Not-checkable failing_test, converged pull-sync-runtime-behind-clone, and marks authority_widening walkable:false", async () => {
+    const synthTpl = {
+      shape: "activity_template", id: "tpl-synth-wh-1234", seq: 1, role: "walk",
+      sig: { in: ["wh_463405b5_in"], out: ["wh_463405b5_out"] },
+      calls: [{ shape: "wh_463405b5_armBC_s1", pointer: {} }],
+      own_stats: { n: 20, alpha: 20, beta: 1, from: "cell" },
+    }
+    const gaps = [
+      { shape: "gap", id: "g-grad", seq: 10, role: "detector", gap_id: "graduation:tpl-synth-wh-123", status: "open", walkable: true, category: "resolver_graduation", template_ref: synthTpl.id },
+      { shape: "gap", id: "g-notcheck", seq: 11, role: "detector", gap_id: "failing-test-deleted", status: "open", walkable: true, category: "failing_test", summary: "Not checkable here: test file deleted" },
+      { shape: "gap", id: "g-real-fail", seq: 12, role: "detector", gap_id: "failing-test-real", status: "open", walkable: true, category: "failing_test", summary: "1 failed in test/real.test.ts" },
+      { shape: "gap", id: "g-sync", seq: 13, role: "detector", gap_id: "pull-sync-runtime-behind-clone-local-tools-vessel", status: "open", walkable: true, category: "pull_sync" },
+      { shape: "gap", id: "g-wide", seq: 14, role: "detector", gap_id: "gate-candidate-widening-1", status: "open", category: "authority_widening" },
+    ]
+    const written: Array<Record<string, unknown>> = []
+    const res = await posteriorDriftCheck({ rows: [synthTpl, ...gaps] }, { write: async (r) => { written.push(r); return true } })
+    expect(res.graduation_count).toBe(0)
+    expect(res.closed).toBe(3)
+    expect(written.some((r) => r.gap_id === "graduation:tpl-synth-wh-123" && r.status === "closed" && r.closed_reason === "unserved_or_retired_template")).toBe(true)
+    expect(written.some((r) => r.gap_id === "failing-test-deleted" && r.status === "closed" && r.closed_reason === "check_not_runnable")).toBe(true)
+    expect(written.some((r) => r.gap_id === "pull-sync-runtime-behind-clone-local-tools-vessel" && r.status === "closed" && r.closed_reason === "superseded_by_pull_sync_convergence")).toBe(true)
+    expect(written.some((r) => r.gap_id === "gate-candidate-widening-1" && r.status === "open" && r.walkable === false)).toBe(true)
+    expect(written.some((r) => r.gap_id === "failing-test-real")).toBe(false)
+  })
 })
