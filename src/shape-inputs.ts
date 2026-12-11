@@ -85,6 +85,10 @@ export const SHAPE_INPUTS: Record<string, Schema> = {
   code_find_import: object(["path", "module"], {
     path: PATH, module: { type: "string", minLength: 1, description: "The module specifier as imported, e.g. \"./calls\"." },
   }),
+  web_search: object(["query"], {
+    query: { type: "string", minLength: 1, description: "The search query." },
+    max_results: { type: "integer", minimum: 1, description: "The most results to return." },
+  }),
 }
 
 export const SHAPE_DESCRIPTIONS: Record<string, string> = {
@@ -130,6 +134,7 @@ export const SHAPE_DESCRIPTIONS: Record<string, string> = {
   gap_recheck: "Counterfactually re-verifies a landed git_land change by running the root detector gap's check on scrubbed base and commit trees in isolated namespaces; answers gapObservation.",
   trace_compile: "Deterministically compiles a credited root episode's clean consumption sub-DAG into deduplicated parameterized activity_template candidates.",
   posterior_drift_check: "Scans recent walk failures and selection posteriors for stagnant unmoved cells; answers posteriorDriftReport.",
+  web_search: "Searches the web for a query and returns up to max_results results; answers webSearchResult.",
 }
 
 // Which calls work in no one walk clone (index.ts wrapped): nothing is said of a clone for them. git_worktree makes
@@ -144,6 +149,7 @@ export const SHAPE_IN_CLONE: Record<string, "unwrapped"> = {
   gap_recheck: "unwrapped",
   trace_compile: "unwrapped",
   posterior_drift_check: "unwrapped",
+  web_search: "unwrapped",
 }
 export const wrapsClone = (name: string): boolean => SHAPE_IN_CLONE[name] !== "unwrapped"
 
@@ -173,6 +179,7 @@ export const SHAPE_ANSWERS: Record<string, string> = {
   bounded_shell: "boundedShellResult",
   code_find_function: "codeFindFunctionResult",
   code_find_import: "codeFindImportResult",
+  web_search: "webSearchResult",
 }
 
 // The answers of the calls that change a file (WRITE_TOOLS): one list, read by the wrapper to tell which answers name an
