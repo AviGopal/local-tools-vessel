@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 import { readRows, resolveRecords, writeRecord } from "./walk-rows"
-import { posteriorDriftCheck } from "./posterior-drift"
 export type TraceRow = Record<string, unknown> & { shape: string; id: string; seq: number }
 export type CompiledTemplate = { sig: { in: string[]; out: string[] }; calls: Array<{ shape: string; pointer: Record<string, unknown> }> }
 const ROOT_GATES = new Set(["outcome", "world_changed", "gap", "request_acts"]), BOOKKEEPING = new Set(["selection", "hop", "failure", "request", "activity_template", "outcome"])
@@ -591,6 +590,5 @@ export const traceCompile = async (pointer: Record<string, unknown>, deps: { wri
   const selRef = typeof pointer.selection_ref === "string" && pointer.selection_ref !== "" ? pointer.selection_ref : typeof activeSel === "string" ? activeSel : undefined, selWriter = String(pool.find((r) => r.id === selRef)?.writer ?? "walk-vessel")
   let written = 0
   if (pointer.write !== false && selRef !== undefined) for (const g of ready) if (await writeFn({ shape: "activity_template", sig: g.tpl.sig, calls: g.tpl.calls, selection_ref: selRef, root: g.roots[0], input_refs: [...new Set(g.roots)] }, selWriter, "walk")) written++
-  if (!Array.isArray(pointer.rows) && pointer.write !== false && (written > 0 || candidateEpisodes.size > 0)) await posteriorDriftCheck({}, { write: writeFn }).catch(() => undefined)
   return { shape: "traceCompileResult", ok: true, templates: ready.map((g) => g.tpl), written }
 }

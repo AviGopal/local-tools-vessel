@@ -2,9 +2,34 @@
 import { existsSync, readdirSync } from "node:fs"
 import { readRows, resolveRecords, writeRecord } from "./walk-rows"
 import { canonicalKey, closedEpisodes, compileEpisodeSubChains } from "./trace-compile"
+import { SHAPE_ANSWERS, SHAPE_INPUTS } from "./shape-inputs"
 
 type Row = Record<string, unknown> & { shape: string; id: string; seq: number }
 const GAP_SHAPE = "gap", WRITER = "posterior-drift-detector", SKIP_META = new Set(["id", "seq", "t", "writer", "role", "by_key", "read_as_fact", "fields_omitted"]), NON_REQ_STATUS = new Set([401, 403, 408, 429])
+const RESERVED_OPEN_TARGETS = new Set<string>([
+  "answer", "due", "request", "world_changed", "request_acts", "owner_seeded", "owner_template_seed",
+  "outcome", "activity_template", "gap", "gapObservation", "gap_observation", "stability", "person_wait",
+  "ask_state", "authentication", "failure", "hop", "selection", "posterior", "record_lapsed", "record_read",
+  "record_summary", "record_wait", "record_wait_exact", "record_write", "channel", "shape_schema",
+  "shape_description", "arm", "prior", "requires", "credits", "repository", "rhythm", "failure_rule",
+  "infra_window", "hold_fact", "wait_bound", "stall_rule", "suite_bound", "land_verdict",
+  "attempt_explanation", "change_wanted", "interpolate", "produce", "llm_completion", "llmModelPolicy",
+  "llmModelPolicy_write", "shapeDescriptions", "shapeProducers", "vesselCapability", "vesselEndpoint",
+  "vesselHealth", "vesselList", "vesselRegistry", "conceptSearch", "capabilityObservation", "surface_watch",
+  "target_watch", "target_probe", "uiView_write", "recordReadResult", "recordSummary", "posteriorResult",
+  ...Object.keys(SHAPE_INPUTS), ...Object.values(SHAPE_ANSWERS),
+])
+const NON_PROJECTABLE_INPUTS = new Set<string>([...RESERVED_OPEN_TARGETS, "cwd", "event_ref", "string", "number", "integer", "boolean", "object", "array", "null", "undefined", "pool", "repo", "evidence_refs", "commit_message"].filter((x) => x !== "world_changed"))
+const OPEN_TARGET_RE = /^[a-z][a-z0-9_]{2,63}$/, OPEN_INPUT_RE = /^[A-Za-z][A-Za-z0-9_-]{1,63}$/, HEX_ID_RE = /^[0-9a-f]{16,}$/i
+export const isValidOpenTarget = (t: string): boolean => OPEN_TARGET_RE.test(t) && !RESERVED_OPEN_TARGETS.has(t)
+export const isProjectableInputShape = (sh: string): boolean => OPEN_INPUT_RE.test(sh) && !HEX_ID_RE.test(sh) && !NON_PROJECTABLE_INPUTS.has(sh)
+const isCleanTplForTopology = (t: Row): boolean => {
+  if (t.role !== "walk") return false
+  const sigIn = (t.sig as { in?: unknown } | undefined)?.in
+  if (!Array.isArray(sigIn) || sigIn.length === 0 || sigIn.some((s) => typeof s !== "string" || !isProjectableInputShape(s))) return false
+  const rawCalls = JSON.stringify(t.calls ?? [])
+  return !rawCalls.includes("/walk-trees/") && !rawCalls.includes("/tmp/")
+}
 const debitedFailure = (r: Row): boolean => {
   if (r.shape !== "failure" || r.role !== "walk") return false
   if (typeof r.blames === "string") return r.blames === "request"
@@ -81,18 +106,16 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
   const activeDescSchemas: Row[] = []
   for (const s of latestDescSchema.values()) {
     if (s.retired === true) continue
-    const tgt = String(s.target ?? "")
-    if (tgt === "" || supersededTargets.has(tgt)) continue
+    const tgt = String(s.target ?? "").trim()
+    const ins = [s.inputs ?? []].flat().map((e) => typeof e === "object" && e !== null ? String((e as { shape?: unknown }).shape ?? "").trim() : String(e ?? "").trim()).filter(Boolean)
+    if (!isValidOpenTarget(tgt) || supersededTargets.has(tgt) || ins.length === 0 || ins.some((sh) => !isProjectableInputShape(sh))) continue
     activeDescSchemas.push(s)
-    for (const e of [s.inputs ?? []].flat()) {
-      const sh = typeof e === "object" && e !== null ? String((e as { shape?: unknown }).shape ?? "") : String(e ?? "")
-      if (sh !== "") {
-        refinedInputs.add(sh)
-        const prev = latestRefiningSchemaByIn.get(sh)
-        if (!prev || s.seq > prev.seq) latestRefiningSchemaByIn.set(sh, s)
-        activeCountByIn.set(sh, (activeCountByIn.get(sh) ?? 0) + 1)
-        targetToInput.set(tgt, sh)
-      }
+    for (const sh of ins) {
+      refinedInputs.add(sh)
+      const prev = latestRefiningSchemaByIn.get(sh)
+      if (!prev || s.seq > prev.seq) latestRefiningSchemaByIn.set(sh, s)
+      activeCountByIn.set(sh, (activeCountByIn.get(sh) ?? 0) + 1)
+      targetToInput.set(tgt, sh)
     }
   }
   const gradFindings: Array<Record<string, unknown>> = [], superposedFindings: Array<Record<string, unknown>> = []
@@ -185,10 +208,11 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
   }
   const unparamByIn = new Map<string, Row[]>()
   for (const tpl of earnedTpls) {
+    if (!isCleanTplForTopology(tpl)) continue
     const sigIn = (tpl.sig as { in?: unknown } | undefined)?.in
     if (!Array.isArray(sigIn) || sigIn.length !== 1) continue
     const inShape = String(sigIn[0] ?? "")
-    if (inShape === "" || inShape === "gap" || inShape === "arm") continue
+    if (!isProjectableInputShape(inShape)) continue
     if (!JSON.stringify(tpl.calls ?? []).includes("sig.in")) unparamByIn.set(inShape, [...(unparamByIn.get(inShape) ?? []), tpl])
   }
   const callSummaryOf = (tpl: { calls?: unknown }): string => {
@@ -239,7 +263,7 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
   const axisGroups = new Map<string, { inShape: string; skel: string; allEps: Set<string>; byCanon: Map<string, Set<string>>; sampleTpls: Map<string, { calls: unknown }>; roots: Set<string>; callStringsByRoot: Map<string, string[]> }>()
   for (const [rId, epKey] of closedEpisodes(fullPool)) {
     const rr = fullById.get(rId), inShape = typeof rr?.shape === "string" ? rr.shape : ""
-    if (inShape === "" || inShape === "gap" || inShape === "arm") continue
+    if (!isProjectableInputShape(inShape)) continue
     const epSkels = new Set<string>()
     const rrInputStr = rawInputStringsOf(rr)
     const subChains = compileEpisodeSubChains(fullPool, rId, { allowUnboundSingleForAxis: true }).filter((m) =>
@@ -341,7 +365,7 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
     const sigIn = (tpl.sig as { in?: unknown } | undefined)?.in
     const firstIn = Array.isArray(sigIn) && sigIn.length > 0 ? String(sigIn[0] ?? "") : ""
     const rootShape = targetToInput.get(firstIn) ?? firstIn
-    if (rootShape === "" || rootShape === "gap" || rootShape === "arm" || (activeCountByIn.get(rootShape) ?? 0) >= MAX_ACTIVE_SCHEMAS_PER_INPUT) continue
+    if (!isProjectableInputShape(rootShape) || (activeCountByIn.get(rootShape) ?? 0) >= MAX_ACTIVE_SCHEMAS_PER_INPUT) continue
     const tplSels = fullPool.filter((r) => r.shape === "selection" && r.a === `run/${tpl.id}` && typeof r.root === "string")
     const posRoots = [...new Set(tplSels.filter((s) => !failedSelsAll.has(s.id)).map((s) => String(s.root)))].slice(0, 3)
     const negRoots = [...new Set(tplSels.filter((s) => failedSelsAll.has(s.id)).map((s) => String(s.root)))].slice(0, 3)
@@ -369,7 +393,7 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
     const a = Number(st.alpha ?? 1), b = Number(st.beta ?? 1), n = typeof st.n === "number" ? Number(st.n) : Math.max(0, a + b - 2)
     if (!(a >= 2 && b >= 2 && n >= 3)) continue
     const rootShape = targetToInput.get(target) ?? ""
-    if (rootShape === "" || rootShape === "gap" || rootShape === "arm" || (activeCountByIn.get(rootShape) ?? 0) >= MAX_ACTIVE_SCHEMAS_PER_INPUT) continue
+    if (!isProjectableInputShape(rootShape) || (activeCountByIn.get(rootShape) ?? 0) >= MAX_ACTIVE_SCHEMAS_PER_INPUT) continue
     const emittedRows = fullPool.filter((r) => r.role === "described" && r.shape === target && typeof r.root === "string")
     const posRoots = [...new Set(emittedRows.filter((r) => !failedSelsAll.has(String(r.selection_ref))).map((r) => String(r.root)))].slice(0, 3)
     const negRoots = [...new Set(emittedRows.filter((r) => failedSelsAll.has(String(r.selection_ref))).map((r) => String(r.root)))].slice(0, 3)
@@ -401,6 +425,10 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
         const rest = isAxis ? gid.slice(14) : gid.slice(20)
         const cIdx = isAxis ? rest.indexOf(":") : rest.indexOf(":conflict-")
         const inShape = cIdx >= 0 ? rest.slice(0, cIdx) : rest
+        if (!isProjectableInputShape(inShape)) {
+          if (g.status === "open" && await writeFn({ ...stripMeta(g), status: "closed", walkable: false, closed_reason: "invalid_topology_input" }, WRITER, "detector")) { written++; closed++ }
+          continue
+        }
         const openEp = latestOpen.get(gid), epKey = openEp ? `${gid}|${openEp.id}` : ""
         const axisSch = isAxis && openEp
           ? activeDescSchemas.filter((s) => {

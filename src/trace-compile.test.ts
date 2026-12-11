@@ -1124,4 +1124,29 @@ describe("A3 trace_compile deterministic sub-chain compiler", () => {
     expect(r3.written).toBe(0)
     expect(w3.length).toBe(0)
   })
+
+  test("[MUST-FAIL] posteriorDriftCheck ignores invalid legacy template inputs and auto-closes open topology:superposed:<invalid> gaps", async () => {
+    const hexIn = "6aa83b8971f493d126807fb2613e0c9b926320b55a67e6d85e39761e10fbb2bf"
+    const dirtyTpls = [
+      { shape: "activity_template", id: "tpl-hop-1", seq: 1, role: "described", sig: { in: ["hop"], out: ["fileContent"] }, calls: [{ shape: "fs_read", pointer: { path: "/a" } }] },
+      { shape: "activity_template", id: "tpl-hop-2", seq: 2, role: "described", sig: { in: ["hop"], out: ["fileContent"] }, calls: [{ shape: "fs_read", pointer: { path: "/b" } }] },
+      { shape: "activity_template", id: "tpl-hex-1", seq: 3, role: "described", sig: { in: [hexIn], out: ["fileContent"] }, calls: [{ shape: "fs_read", pointer: { path: "/c" } }] },
+      { shape: "activity_template", id: "tpl-hex-2", seq: 4, role: "described", sig: { in: [hexIn], out: ["fileContent"] }, calls: [{ shape: "fs_read", pointer: { path: "/d" } }] },
+      { shape: "activity_template", id: "tpl-cwd-1", seq: 5, role: "described", sig: { in: ["cwd"], out: ["fileContent"] }, calls: [{ shape: "fs_read", pointer: { path: "/e" } }] },
+      { shape: "activity_template", id: "tpl-cwd-2", seq: 6, role: "described", sig: { in: ["cwd"], out: ["fileContent"] }, calls: [{ shape: "fs_read", pointer: { path: "/f" } }] },
+    ]
+    const openBadGaps = [
+      { shape: "gap", id: "g-bad-hop", seq: 10, role: "detector", gap_id: "topology:superposed:hop", status: "open", category: "topology_expansion", walkable: true },
+      { shape: "gap", id: "g-bad-sel", seq: 11, role: "detector", gap_id: "topology:superposed:selection", status: "open", category: "topology_expansion", walkable: true },
+      { shape: "gap", id: "g-bad-hex", seq: 12, role: "detector", gap_id: `topology:superposed:${hexIn}`, status: "open", category: "topology_expansion", walkable: true },
+      { shape: "gap", id: "g-bad-tool", seq: 13, role: "detector", gap_id: "topology:superposed:bounded_shell", status: "open", category: "topology_expansion", walkable: true },
+      { shape: "gap", id: "g-bad-str", seq: 14, role: "detector", gap_id: "topology:superposed:string", status: "open", category: "topology_expansion", walkable: true },
+    ]
+    const written: Array<Record<string, unknown>> = []
+    const res = await posteriorDriftCheck({ rows: [...dirtyTpls, ...openBadGaps] }, { write: async (r) => { written.push(r); return true } })
+    expect(res.topology_count).toBe(0)
+    expect(res.closed).toBe(5)
+    expect(written.filter((r) => r.status === "closed" && r.closed_reason === "invalid_topology_input").length).toBe(5)
+    expect(written.some((r) => r.status === "open" && String(r.gap_id ?? "").startsWith("topology:"))).toBe(false)
+  })
 })
