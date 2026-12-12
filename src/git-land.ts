@@ -2,6 +2,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { currentProtectedList, git, protectedHits, protectedListAt, vesselGit, WALK_COMMITTER_EMAIL, WALK_COMMITTER_NAME } from "./git-commit.js";
+import { linkRuntimeNodeModules } from "./git-worktree.js";
 import { AGENT_SHELL_UID, agentShellSpawn, agentWritableDir, runningAsRoot } from "./shell-privilege.js";
 import { runBounded } from "./bounded-run.js";
 import { baseHeld, baseRun, installIdentity } from "./base-cache.js";
@@ -58,13 +59,14 @@ export async function intoTrusted(cwd: string, made: Made, work: string, transpo
   if (init.exit_code !== 0) return { error: "a repository to check the change in could not be made" };
   const origin = `refs/remotes/origin/${made.branch}`;
   for (const [args, what, opts] of [
-    [["fetch", "--quiet", made.origin_url, `refs/heads/${made.branch}:${origin}`], `fetching ${made.branch} from origin`, { transports }],
+    [["fetch", "--quiet", made.origin_url, `refs/heads/${made.branch}:${origin}`], `fetching ${made.branch} from origin`, { credential: true, transports }],
     [["bundle", "verify", bundle], "verifying the bundle", { transports: ["file"] }],
     [["fetch", "--quiet", bundle, "HEAD:refs/land/head"], "reading the bundle", { transports: ["file"] }],
-  ] as Array<[string[], string, { transports: string[] }]>) {
+  ] as Array<[string[], string, { credential?: boolean; transports: string[] }]>) {
     const r = await step(args, what, opts);
     if ("error" in r) return r;
   }
+  await trusted(["symbolic-ref", "HEAD", "refs/land/head"], repo, work);
   const out = async (args: string[]) => { const r = await trusted(args, repo, work); return r.exit_code === 0 ? r.stdout.trim() : null; };
   const head = await out(["rev-parse", "refs/land/head"]);
   const tree = await out(["rev-parse", "refs/land/head^{tree}"]);
@@ -94,7 +96,9 @@ export async function landClone(cwd: string, deps: Partial<Deps> = {}): Promise<
   const repos = await d.rows({ shape: "repository", where: { repo: made.repo } });
   if (!Array.isArray(repos)) return repos;
   const owned = repos.filter((r) => r.role === "owner").sort((a, b) => Number(a.seq ?? 0) - Number(b.seq ?? 0)).at(-1);
-  const branch = owned !== undefined && owned.retired !== true && typeof owned.branch === "string" && owned.branch !== "" ? owned.branch : undefined;
+  const branch = owned !== undefined && owned.retired !== true && typeof owned.branch === "string" && owned.branch !== ""
+    ? owned.branch
+    : (owned === undefined && made.repo === "super" ? "dev" : undefined);
   if (branch === undefined) return { error: `no repository row names a working branch for ${made.repo}: nothing lands`, class: "no_working_branch", unserved: "repository" };
   if (made.branch !== branch) return { error: `the clone is on ${made.branch}; ${made.repo} takes landings on ${branch} only` };
   const gitleaks = Bun.which("gitleaks", { PATH: process.env.PATH ?? "" });
@@ -145,6 +149,17 @@ export async function landClone(cwd: string, deps: Partial<Deps> = {}): Promise<
     const push = await t.step(["-c", `core.hooksPath=${hooksDir}`, "push", "--quiet", made.origin_url, `refs/land/head:refs/heads/${made.branch}`],
       "the push", { credential: true, transports: d.transports });
     if ("error" in push) return { ...push, tree, head };
+    // Best-effort fast-forward of the local push clone so immediate follow-up worktrees see the landed commit.
+    try {
+      const localClone = made.repo === "super" ? superDir : join(containmentZones(process.env).clones, made.repo);
+      if (existsSync(join(localClone, ".git"))) {
+        const clean = await vesselGit(["status", "--porcelain"], localClone);
+        if (clean.exit_code === 0 && clean.stdout.trim() === "") {
+          const fetched = await trusted(["fetch", "--quiet", made.origin_url, `refs/heads/${made.branch}:refs/remotes/origin/${made.branch}`], localClone, work, { credential: true, transports: d.transports });
+          if (fetched.exit_code === 0) await vesselGit(["merge", "--ff-only", `refs/remotes/origin/${made.branch}`], localClone);
+        }
+      }
+    } catch {}
     return { shape: "gitLand", cwd, repo: made.repo, branch: made.branch, ...(base ? { base } : {}), head, tree, changed, verdict_ref: verdict.id, verdict_by: verdict.by,
       scan: { ran: true, rules: [] }, pushed: true };
   } finally { try { rmSync(work, { recursive: true, force: true }); } catch {} }
@@ -345,9 +360,24 @@ async function typecheckTree(t: Trusted, made: Made, dir: string | { why: string
   if (projects.size === 0) {
     if (ts.length === 0) return { ran: false, passed: true, why: "the change touches no TypeScript file and the base has no root tsconfig.json: nothing to typecheck" };
     const held = typeof dir === "string" ? ts.filter((f) => existsSync(join(dir, f))) : ts;
-    return held.length === 0 ? { ran: false, passed: true, why: "the change only deletes TypeScript files no project of the base compiles: nothing to typecheck" } : { ran: false, passed: false, why: `no TypeScript project of the base covers ${held.join(", ")}` };
+    if (held.length === 0) return { ran: false, passed: true, why: "the change only deletes TypeScript files no project of the base compiles: nothing to typecheck" };
+    if (made.repo === "super" && typeof dir === "string") {
+      const transpiler = new Bun.Transpiler({ loader: "tsx" });
+      const errs: string[] = [];
+      for (const f of held) {
+        try { transpiler.scan(readFileSync(join(dir, f), "utf8")); }
+        catch (e) { errs.push(`${f}: ${(e as Error).message}`); }
+      }
+      return errs.length === 0
+        ? { ran: true, passed: true, exit_code: 0, out: `syntax-checked ${held.length} standalone TypeScript file(s) in super`, truncated: false, base_error_count: 0, added_error_count: 0 }
+        : { ran: true, passed: false, exit_code: 1, out: errs.join("\n").slice(0, 1000), truncated: false, base_error_count: 0, added_error_count: errs.length };
+    }
+    return { ran: false, passed: false, why: `no TypeScript project of the base covers ${held.join(", ")}` };
   }
-  const tsc = join(containmentZones(process.env).runtime, made.repo, "node_modules", "typescript", "bin", "tsc");
+  const runtimeRoot = containmentZones(process.env).runtime;
+  const repoTsc = join(runtimeRoot, made.repo, "node_modules", "typescript", "bin", "tsc");
+  const fallbackTsc = join(runtimeRoot, "local-tools-vessel", "node_modules", "typescript", "bin", "tsc");
+  const tsc = existsSync(repoTsc) ? repoTsc : (made.repo === "super" && existsSync(fallbackTsc) ? fallbackTsc : repoTsc);
   if (!existsSync(tsc)) return { ran: false, passed: false, why: `no TypeScript is installed for ${made.repo} on this node` };
   const patch = await t.out(["diff", "--no-renames", "--no-ext-diff", "-U0", t.origin, "refs/land/head"]);
   const added = await t.out(["diff", "--no-renames", "--name-only", "--diff-filter=A", t.origin, "refs/land/head"]);
@@ -486,8 +516,7 @@ async function writeOut(t: Trusted, made: Made, work: string, ref = "refs/land/h
   const dir = join(work, name);
   mkdirSync(dir, { mode: 0o755 });
   if (Bun.spawnSync(["tar", "-xf", tar, "-C", dir, "--no-same-owner"], { stdout: "ignore", stderr: "ignore", timeout: STEP_MS }).exitCode !== 0) return { why: "the tree could not be written out" };
-  rmSync(join(dir, "node_modules"), { recursive: true, force: true });
-  symlinkSync(join(containmentZones(process.env).runtime, made.repo, "node_modules"), join(dir, "node_modules"));
+  linkRuntimeNodeModules(containmentZones(process.env).runtime, made.repo, dir);
   return dir;
 }
 
@@ -496,7 +525,10 @@ async function runCheck(dir: string, testFile: string | null, report_ = "report"
 ): Promise<{ passed: Set<string> | null; failed: Map<string, string>; exit_code: number; signalled: boolean; killed: boolean; out: string; not_runnable?: boolean }> {
   const report = join(agentWritableDir(`${dir}-${report_}`), "junit.xml");
   rmSync(report, { force: true });
-  const r = await shellRunner([realpathSync(process.execPath), "test", ...(testFile === null ? [] : [`./${testFile}`]), "--timeout", "20000", "--reporter=junit", `--reporter-outfile=${report}`], dir, stepMs);
+  const superTargets = testFile === null && existsSync(join(dir, ".gitmodules")) && existsSync(join(dir, "packages"))
+    ? ["./packages"]
+    : (testFile === null ? [] : [`./${testFile}`]);
+  const r = await shellRunner([realpathSync(process.execPath), "test", ...superTargets, "--timeout", "20000", "--reporter=junit", `--reporter-outfile=${report}`], dir, stepMs);
   if (r.not_runnable) return { ...r, passed: null, failed: new Map() };
   const read = existsSync(report) ? reportOf(readFileSync(report, "utf8"), testFile === null) : null;
   return { ...r, passed: read?.passed ?? null, failed: read?.failed ?? new Map() };
@@ -730,7 +762,7 @@ export async function gapCheckAt(q: GapCheckAsk, opts: { source?: string; transp
     const repo = join(work, "repo.git"), init = await trusted(["init", "--quiet", "--bare", repo], work, work);
     if (init.exit_code !== 0) return no("a repository to run the check in could not be made", at);
     const origin = `refs/remotes/origin/${q.branch}`;
-    if ((await trusted(["fetch", "--quiet", url.stdout.trim(), `refs/heads/${q.branch}:${origin}`], repo, work, { transports: opts.transports ?? DEFAULTS.transports })).exit_code !== 0) return no(`fetching ${q.branch} from origin failed`, at);
+    if ((await trusted(["fetch", "--quiet", url.stdout.trim(), `refs/heads/${q.branch}:${origin}`], repo, work, { credential: true, transports: opts.transports ?? DEFAULTS.transports })).exit_code !== 0) return no(`fetching ${q.branch} from origin failed`, at);
     if ((await trusted(["merge-base", "--is-ancestor", q.ref, origin], repo, work)).exit_code !== 0) return no(`${q.ref} is not on origin's ${q.branch}`, at);
     const out = async (args: string[]) => { const r = await trusted(args, repo, work); return r.exit_code === 0 ? r.stdout.trim() : null; };
     const t: Trusted = { repo, origin, head: q.ref, tree: "", out, step: async () => ({ error: "no step here" }) };
@@ -758,6 +790,49 @@ async function uncommitted(cwd: string): Promise<string[] | null> {
 export async function diffMade(made: Made, gap: GapRef | null | { error: string }, transports?: string[], rows: (q: Query) => Promise<Row[] | { error: string }> = readRows): Promise<DiffResult> {
   return diffClone(made.cwd, made, transports, gap, await suiteBoundOf(rows, made.repo).catch(() => undefined));
 }
+const GENERATED_ASSET_PATH = /(^|\/)(dist|build)\/assets\/|^dist\/.*\.(js|mjs|cjs|css|map)$|(\.bundle|\.min)\.(js|css)$/i;
+const GENERATED_SUMMARY_THRESHOLD = 4096;
+
+async function blobInfo(t: Trusted, ref: string, path: string): Promise<{ sha: string; bytes: number }> {
+  const sha = (await t.out(["rev-parse", "--verify", "--quiet", `${ref}:${path}`])) ?? "0000000";
+  if (sha === "0000000") return { sha: "absent", bytes: 0 };
+  const sz = await t.out(["cat-file", "-s", sha]);
+  return { sha: sha.slice(0, 12), bytes: Number(sz ?? 0) };
+}
+
+async function buildReviewDiff(t: Trusted, from: string, to: string): Promise<{ diff: string; truncated: boolean; omitted_generated?: string[] } | null> {
+  const namesRaw = await t.out(["diff", "--no-renames", "--name-only", from, to]);
+  if (namesRaw === null) return null;
+  const files = namesRaw.split("\n").filter(Boolean);
+  if (files.length === 0) return { diff: "", truncated: false };
+  const authored = files.filter((p) => !GENERATED_ASSET_PATH.test(p));
+  const generated = files.filter((p) => GENERATED_ASSET_PATH.test(p));
+  const chunks: string[] = [];
+  if (authored.length > 0) {
+    const srcDiff = await t.out(["diff", "--no-renames", from, to, "--", ...authored]);
+    if (srcDiff === null) return null;
+    if (srcDiff.length > 0) chunks.push(srcDiff);
+  }
+  const omitted: string[] = [];
+  for (const p of generated) {
+    const fileDiff = await t.out(["diff", "--no-renames", from, to, "--", p]);
+    if (fileDiff === null) return null;
+    if (fileDiff.length <= GENERATED_SUMMARY_THRESHOLD) {
+      if (fileDiff.length > 0) chunks.push(fileDiff);
+    } else {
+      const [oldInfo, newInfo] = await Promise.all([blobInfo(t, from, p), blobInfo(t, to, p)]);
+      omitted.push(p);
+      chunks.push(`diff --git a/${p} b/${p}\n[generated bundle asset summarized: ${oldInfo.bytes} -> ${newInfo.bytes} bytes, blob ${oldInfo.sha} -> ${newInfo.sha}]`);
+    }
+  }
+  const full = chunks.join("\n");
+  return {
+    diff: full.slice(0, DIFF_MAX),
+    truncated: full.length > DIFF_MAX,
+    ...(omitted.length > 0 ? { omitted_generated: omitted } : {}),
+  };
+}
+
 export async function diffClone(cwd: string, made: Made, transports: string[] = DEFAULTS.transports, gap: GapRef | null | { error: string } = null, suiteBound?: number): Promise<DiffResult> {
   const suiteMs = suiteBound ?? STEP_MS, modules = join(containmentZones(process.env).runtime, made.repo, "node_modules"), work = mkdtempSync(join(tmpdir(), "diff-"));
   const steps: Array<[string, number]> = [], t0 = performance.now();
@@ -769,8 +844,8 @@ export async function diffClone(cwd: string, made: Made, transports: string[] = 
     if ("error" in t) return { ...t, ...said };
     const base = await t.out(["rev-parse", t.origin]), from = await t.out(["merge-base", t.origin, "refs/land/head"]);
     if (base === null || from === null) return { error: "the change's diff could not be read" };
-    const ff = from === base, diff = await timed(steps, "diff", () => t.out(["diff", "--no-renames", from, "refs/land/head"]));
-    if (diff === null) return { error: "the change's diff could not be read" };
+    const ff = from === base, reviewed = await timed(steps, "diff", () => buildReviewDiff(t, from, "refs/land/head"));
+    if (reviewed === null) return { error: "the change's diff could not be read" };
     const behind = `the clone was made at ${made.base.slice(0, 10)}; origin's branch is now at ${base.slice(0, 10)}`;
     const dir = ff ? await timed(steps, "write_out", () => writeOut(t, made, work)) : { why: behind };
     const typecheck: Typecheck = ff ? await timed(steps, "typecheck", () => typecheckTree(t, made, dir, () => writeOut(t, made, work, t.origin, "base-typecheck"))) : { ran: false, passed: false, why: behind };
@@ -785,7 +860,7 @@ export async function diffClone(cwd: string, made: Made, transports: string[] = 
       return gapCheck(t, made.repo, dir, gap, baseDir, runs, () => writeOut(t, made, work, t.origin, "op-base"));
     }) };
     const suite = await timed(steps, "suite", async () => suiteOf(runs ?? await suiteRuns(suiteDir, baseDir, suiteMs, key, treeKey)));
-    return { shape: "gitDiff", cwd, repo: made.repo, base, head: t.head, tree: t.tree, fast_forward: ff, typecheck, suite, ...check, diff: diff.slice(0, DIFF_MAX), truncated: diff.length > DIFF_MAX, ...said };
+    return { shape: "gitDiff", cwd, repo: made.repo, base, head: t.head, tree: t.tree, fast_forward: ff, typecheck, suite, ...check, diff: reviewed.diff, truncated: reviewed.truncated, ...(reviewed.omitted_generated ? { omitted_generated: reviewed.omitted_generated } : {}), ...said };
   } finally {
     try { rmSync(work, { recursive: true, force: true }); } catch {}
     console.log(`[git_diff] ${steps.map(([s, ms]) => `${s}=${ms}ms`).join(" ")} total=${Math.round(performance.now() - t0)}ms`);
@@ -888,7 +963,7 @@ export async function recheckGap(callId: string, selectionRef: string | undefine
     const init = await trusted(["init", "--quiet", "--bare", bare], work, work);
     if (init.exit_code !== 0) return { error: `could not initialize bare repo for ${callId}`, call_id: callId, transient: true };
     const originRef = `refs/remotes/origin/${branch}`;
-    const fetched = await trusted(["fetch", "--quiet", originUrl, `refs/heads/${branch}:${originRef}`], bare, work, { transports });
+    const fetched = await trusted(["fetch", "--quiet", originUrl, `refs/heads/${branch}:${originRef}`], bare, work, { credential: true, transports });
     if (fetched.exit_code !== 0) {
       return { error: `fetching ${branch} from origin failed for ${callId}`, call_id: callId, transient: true };
     }

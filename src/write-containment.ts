@@ -170,7 +170,7 @@ export function zoneOf(realPath: string, z: Zones): { zone: Zone; root: string; 
   return null;
 }
 
-export type ScopeRead = { readable: true; excluded: string[]; source: string } | { readable: false; reason: string };
+export type ScopeRead = { readable: true; excluded: string[]; unrestricted?: boolean; source: string } | { readable: false; reason: string };
 
 export function parseScope(text: string, source: string): ScopeRead {
   const j = JSON.parse(text) as { autonomyScope?: { excluded_paths?: unknown; unrestricted?: unknown } };
@@ -178,7 +178,7 @@ export function parseScope(text: string, source: string): ScopeRead {
   const raw = Array.isArray(body.excluded_paths) ? body.excluded_paths : [];
   const excluded = raw.filter((e): e is string => typeof e === "string" && e.trim().length > 0).map((e) => e.trim().replace(/^\.\//, ""));
   if (excluded.length === 0 && body.unrestricted !== true) return { readable: false, reason: `${source} names no excluded_paths and is not explicitly unrestricted` };
-  return { readable: true, excluded, source };
+  return { readable: true, excluded, ...(body.unrestricted === true ? { unrestricted: true } : {}), source };
 }
 
 /**

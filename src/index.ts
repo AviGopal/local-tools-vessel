@@ -13,7 +13,7 @@ import { containWrite, WRITE_CONTAINMENT_ERROR, WRITE_GRANT_FIELD } from "./writ
 import { containShell } from "./shell-containment.js";
 import { runAllowlistedScript } from "./script-runner.js";
 import { commitInClone } from "./git-commit.js";
-import { makeWorktree } from "./git-worktree.js";
+import { makeWorktree, runtimeNodeEnv, walkTreesDir } from "./git-worktree.js";
 import { reclaimWalkTrees } from "./walk-trees-reclaim.js";
 import { detect } from "./walk-failure-detect.js";
 import { traceCompile } from "./trace-compile.js";
@@ -246,10 +246,17 @@ const boundedShellResolver: ResolverHandler = async (ctx) => {
   try {
     const execId = str(ctx.body, "impulse", "pointer", "execution_id") ?? str(ctx.body, "execution_id");
     if (!execId) console.log(`[local-tools] bounded_shell request WITHOUT execution_id — body keys=${JSON.stringify(Object.keys((ctx.body as object) ?? {}))} pointer keys=${JSON.stringify(Object.keys(((ctx.body as any)?.impulse?.pointer as object) ?? {}))} ${cmdRef(command)}`);
-    const run = agentShellSpawn(["bash", "-c", groupBounded(command, timeoutSec)], agentShellEnv(process.env, execId ? { SUBSTRATE_EXECUTION_ID: execId } : {}), tmpdir());
+    const treesDir = walkTreesDir(process.env);
+    let wtNodeEnv: Record<string, string> = {};
+    if (cwd.startsWith(treesDir + "/")) {
+      const seg = cwd.slice(treesDir.length + 1).split("/")[0] ?? "";
+      const repoMatch = seg.match(/^([a-z0-9][a-z0-9-]*?)-[a-z0-9]+-[0-9a-f]{8}$/);
+      if (repoMatch?.[1]) wtNodeEnv = runtimeNodeEnv(RUNTIME_ROOT, repoMatch[1], process.env.PATH ?? "");
+    }
+    const run = agentShellSpawn(["bash", "-c", groupBounded(command, timeoutSec)], agentShellEnv(process.env, { ...wtNodeEnv, ...(execId ? { SUBSTRATE_EXECUTION_ID: execId } : {}) }), tmpdir());
     done = run.done;
     const { stdout, stderr, exit_code } = await runBounded(run.argv, { cwd, env: run.env, stepMs: (timeoutSec + 5) * 1000 });
-    return { shape: "boundedShellResult", stdout, stderr, exit_code };
+    return { shape: "boundedShellResult", command, cwd, exit_code, stdout, stderr };
   } finally { void done(); if (slot) await slot.release(); }
 };
 
@@ -259,9 +266,11 @@ const scriptRun: ResolverHandler = async (ctx) => {
   return runAllowlistedScript(pointer).catch((e) => ({ error: `script runner failed: ${(e as Error)?.name ?? "error"}` }));
 };
 
-const gitStatus: ResolverHandler = async (ctx) =>
-  sh("git status --porcelain", str(ctx.body, "impulse", "pointer", "cwd") ?? str(ctx.body, "cwd")).then(r => ({ shape: "gitStatus", ...r }))
+const gitStatus: ResolverHandler = async (ctx) => {
+  const cwd = str(ctx.body, "impulse", "pointer", "cwd") ?? str(ctx.body, "cwd");
+  return sh("git status --porcelain", cwd).then(r => ({ shape: "gitStatus", ...(cwd ? { cwd } : {}), ...r }))
     .catch(refusedOrError);
+};
 
 const gitDiff: ResolverHandler = async (ctx) => {
   const cwd = pstr(ctx, "cwd");
@@ -273,7 +282,7 @@ const gitDiff: ResolverHandler = async (ctx) => {
     }
   }
   const staged = (ctx.body as Record<string, unknown>)?.staged === true;
-  return sh(staged ? "git diff --staged" : "git diff", cwd).then(r => ({ shape: "gitDiff", ...r })).catch(refusedOrError);
+  return sh(staged ? "git diff --staged" : "git diff", cwd).then(r => ({ shape: "gitDiff", ...(cwd ? { cwd } : {}), ...r })).catch(refusedOrError);
 };
 
 const gitCommit: ResolverHandler = async (ctx) => {

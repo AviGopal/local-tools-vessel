@@ -16,12 +16,11 @@ import { WRITE_TOOLS } from "./write-containment.js"
 
 type Schema = Record<string, unknown>
 
-const PATH = { type: "string", minLength: 1, description: "A file: absolute, repos/<vessel>/…, or relative to the workspace. To " +
-  "read a file you are changing, name it by its path in the clone git_worktree made for the change." }
-// A change is written only in the clone git_worktree made: the workspace is the live checkout and repos/<vessel>/… the
+const PATH = { type: "string", minLength: 1, description: "A file: absolute (/vessels/<repo>/… for live read-only source, or /workspace/git/walk-trees/… inside a git_worktree clone), repos/<vessel>/…, or relative to the workspace. To read a file you are changing, name it by its path in the clone git_worktree made." }
+// A change is written only in the clone git_worktree made: the workspace is the live checkout and /vessels/<repo>/… the
 // running vessels, which no tool writes, so a writer's path is declared as the one spelling a change can be written at.
 export const WRITE_IN_CLONE = "write in the clone git_worktree made for this change: an absolute path under the cwd its " +
-  "answer gave, never a path relative to the workspace or a repos/<vessel>/… path"
+  "answer gave (/workspace/git/walk-trees/…), never a path relative to the workspace or a repos/<vessel>/… path"
 const WRITE_PATH = { type: "string", minLength: 1, description: `The file to change. ${WRITE_IN_CLONE[0].toUpperCase()}${WRITE_IN_CLONE.slice(1)}.` }
 const LINE = { type: "integer", minimum: 1 }
 const object = (required: string[], properties: Record<string, unknown>): Schema => ({ type: "object", required, properties })
@@ -56,7 +55,7 @@ export const SHAPE_INPUTS: Record<string, Schema> = {
   code_verify_typecheck: object(["cwd"], { cwd: { type: "string", minLength: 1, description: "The package directory." } }),
   bounded_shell: object(["command"], {
     command: { type: "string", minLength: 1 },
-    cwd: { type: "string", description: "Default: a scratch directory the command may write." },
+    cwd: { type: "string", description: "Working directory (pass the git_worktree cwd to run tests/builds in a clone; default: scratch dir)." },
   }),
   git_status: object([], { cwd: { type: "string", description: "The repository; default the workspace." } }),
   git_diff: object([], { cwd: { type: "string", description: "The repository, or a clone git_worktree made; default the workspace." } }),

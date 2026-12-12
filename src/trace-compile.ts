@@ -166,11 +166,12 @@ const extractEpisodeSegments = (
       if (String(h.pointer_type ?? "") === "activity_template") continue
       const ans = ansByCall.get(cid), endOut = typeof endH.output === "object" && endH.output !== null && !Array.isArray(endH.output) ? (endH.output as Record<string, unknown>) : {}
       const os = outShapeOf(h)
+      const hasCallId = ans?.call_id !== undefined || endOut.call_id !== undefined
       steps.push({
         seq: h.seq, selId: sel.id, callId: cid, ansId: ans?.id,
         allCallIds: [cid], allAnsIds: ans ? [ans.id] : [], boundRefs: boundRefsOf(h),
         shape: String(h.pointer_type), rawArgs: argsOf(h),
-        out: { call_id: cid, ...endOut, ...(ans ?? {}) }, outShapes: os ? [os] : [],
+        out: { ...(hasCallId ? { call_id: cid } : {}), ...endOut, ...(ans ?? {}) }, outShapes: os ? [os] : [],
       })
     }
   }
@@ -288,6 +289,10 @@ const extractEpisodeSegments = (
     if (!bad) {
       for (const st of g) for (const req of activeReqs) if (String(req.for) === st.shape && !sigIn.includes(String(req.needs)) && epRows.some((r) => r.shape === String(req.needs) && r.seq < st.seq)) sigIn.push(String(req.needs))
       if (prevVerdict !== undefined && prevVerdict.r === 1 && !sigIn.includes(prevVerdict.shape)) sigIn.push(prevVerdict.shape)
+      if (g.some((st) => st.shape === "git_land") && !sigIn.includes("land_verdict")) {
+        const landVerdict = epVerdicts.filter((r) => r.shape === "land_verdict" && Number(r.r) === 1 && r.seq < g.at(-1)!.seq).at(-1)
+        if (landVerdict !== undefined) sigIn.push("land_verdict")
+      }
       if (sigIn.length === 0 && typeof rootRow?.shape === "string" && rootRow.shape !== "" && !BOOKKEEPING.has(rootRow.shape)) sigIn.push(rootRow.shape)
     }
     if (bad || sigOut.length === 0) return undefined
@@ -295,7 +300,8 @@ const extractEpisodeSegments = (
     if (calls.length === 1) {
       const hasInputParam = JSON.stringify(calls[0]!.pointer).includes("{{ sig.in[")
       const allNonWalkInputs = [...slotRowIds.values()].every((rid) => rid === rootId || byId.get(rid)?.role === "described")
-      if ((hasInputParam && allNonWalkInputs) || (allowUnboundSingle && slotRowIds.size === 0)) return { sig: { in: sigIn, out: sigOut }, calls }
+      const verdictGated = prevVerdict !== undefined && Number(prevVerdict.r) === 1
+      if ((hasInputParam && (allNonWalkInputs || verdictGated)) || (allowUnboundSingle && slotRowIds.size === 0)) return { sig: { in: sigIn, out: sigOut }, calls }
     }
     return undefined
   }
@@ -525,7 +531,7 @@ export const closedEpisodes = (pool: TraceRow[]): Map<string, string> => {
     if (r.role === "walk" && r.shape === "gapObservation") addPassingObs(r, r.seq, false)
     if (r.role === "detector" && r.shape === "gapObservation") addPassingObs(r, r.seq, true)
     if (r.role === "walk" && r.shape === "hop" && r.phase === "ended" && typeof r.output === "object" && r.output !== null && (r.output as Record<string, unknown>).shape === "gapObservation") addPassingObs(r.output as Record<string, unknown>, r.seq, false)
-    if (r.shape === "outcome" && (r.role === "person" || r.role === "detector") && Number(r.r) === 1) for (const id of [r.input_refs].flat().map(String)) for (const root of [byId.get(id)?.input_refs].flat().map(String)) if (byId.has(root)) out.set(root, out.get(root) ?? root)
+    if (r.shape === "outcome" && (r.role === "person" || r.role === "detector") && Number(r.r) > 0) for (const id of [r.input_refs].flat().map(String)) for (const root of [byId.get(id)?.input_refs].flat().map(String)) if (byId.has(root)) out.set(root, out.get(root) ?? root)
     if (r.role === "walk" && r.shape === "hop" && r.phase === "ended" && typeof r.output === "object" && r.output !== null && (r.output as Record<string, unknown>).shape === "gitLand" && (r.output as Record<string, unknown>).pushed === true) {
       const sel = byId.get(String(r.selection_ref ?? "")), rid = typeof sel?.root === "string" ? sel.root : ""
       if (rid !== "" && byId.get(rid)?.shape !== "gap" && !pIdx.rejectedIds.has(rid)) out.set(rid, out.get(rid) ?? rid)

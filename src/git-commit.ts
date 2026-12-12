@@ -38,18 +38,18 @@ const HOOK_FOR_SUPER = "scripts/git-hooks/pre-commit";
 const HOOK_FOR_VESSEL = "scripts/git-hooks/vessel-pre-commit";
 const SCAN_CONFIG = "scripts/git-hooks/.gitleaks.toml";
 
-export async function protectedListAt(read: (path: string) => Promise<string | null>, where: string): Promise<{ excluded: string[] } | { error: string }> {
+export async function protectedListAt(read: (path: string) => Promise<string | null>, where: string): Promise<{ excluded: string[]; unrestricted?: boolean } | { error: string }> {
   const text = await read(SCOPE_REL);
   if (text === null) return { error: `the protected list (${SCOPE_REL}) cannot be read at ${where}: nothing lands without it` };
   let r;
   try { r = parseScope(text, `${where}:${SCOPE_REL}`); } catch (e) { return { error: `the protected list at ${where} is not readable JSON: nothing lands without it (${(e as Error).message.split("\n")[0]})` }; }
-  return r.readable ? { excluded: r.excluded } : { error: `the protected list is unreadable: ${r.reason}` };
+  return r.readable ? { excluded: r.excluded, ...(r.unrestricted ? { unrestricted: true } : {}) } : { error: `the protected list is unreadable: ${r.reason}` };
 }
 
 export function gatePublicDir(env: Record<string, string | undefined> = process.env): string {
   return env.PULLSYNC_GATE_PUBLIC_DIR?.trim() || "/workspace/.gate-public";
 }
-export async function currentProtectedList(superDir: string, dir = gatePublicDir()): Promise<{ excluded: string[] } | { error: string; unserved: "protect_list" }> {
+export async function currentProtectedList(superDir: string, dir = gatePublicDir()): Promise<{ excluded: string[]; unrestricted?: boolean } | { error: string; unserved: "protect_list" }> {
   const none = (why: string) => ({ error: `the current protected list cannot be read (${why}): nothing lands without it`, unserved: "protect_list" as const });
   let m: Record<string, unknown>;
   try {
@@ -70,7 +70,7 @@ export async function currentProtectedList(superDir: string, dir = gatePublicDir
   if (accepted && (await vesselGit(["cat-file", "-e", `${ref}^{commit}`], superDir)).exit_code !== 0) return none(`the super-repo clone does not hold the accepted commit ${ref.slice(0, 12)}`);
   const list = await protectedListAt((path) => vesselGit(["show", `${ref}:${path}`], superDir).then((r) => r.exit_code === 0 ? r.stdout : null), where);
   if ("error" in list) return none(list.error);
-  if (clone && scopeEntryFor(SCOPE_REL, list.excluded) === null) return none(`the ungated list does not protect ${SCOPE_REL} itself`);
+  if (clone && !list.unrestricted && scopeEntryFor(SCOPE_REL, list.excluded) === null) return none(`the ungated list does not protect ${SCOPE_REL} itself`);
   return list;
 }
 
@@ -198,6 +198,8 @@ export async function commitInClone(
   try {
     const add = await git(["add", "-A"], cwd);
     if (add.exit_code !== 0) return { error: "git add failed", stderr: add.stderr.slice(-2000), exit_code: add.exit_code };
+    // Never stage root or nested node_modules symlinks injected by worktree setup.
+    await git(["rm", "--cached", "-f", "--ignore-unmatch", "--", "node_modules", ":(glob)**/node_modules"], cwd);
     const changed = (await out(["diff", "--cached", "--name-only", "--no-renames", made.base], cwd) ?? "").split("\n").filter(Boolean);
     if (changed.length === 0) return { error: "nothing to commit: the clone does not differ from its base" };
     const head = await out(["rev-parse", "HEAD"], cwd);

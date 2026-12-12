@@ -128,11 +128,11 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
     if (tpl.role !== "walk" || tpl.retired === true) return false
     const sigIn = (tpl.sig as { in?: unknown } | undefined)?.in
     if (Array.isArray(sigIn)) {
-      if (sigIn.length === 0 || sigIn.some((s) => typeof s !== "string" || SYNTH_BENCH_RE.test(s) || retiredSchemaTargets.has(s) || (s !== "gap" && !isProjectableInputShape(s)))) return false
+      if (sigIn.length === 0 || sigIn.some((s) => typeof s !== "string" || s.trim() === "" || SYNTH_BENCH_RE.test(s) || retiredSchemaTargets.has(s))) return false
     }
     if (Array.isArray(tpl.calls)) {
       const cs = tpl.calls as Array<{ shape?: unknown }>
-      if (cs.length === 0 || cs.some((c) => typeof c?.shape !== "string" || SYNTH_BENCH_RE.test(c.shape) || retiredSchemaTargets.has(c.shape) || !(c.shape === "activity_template" || c.shape in SHAPE_INPUTS || c.shape === "record_read" || c.shape === "record_summary"))) return false
+      if (cs.length === 0 || cs.some((c) => typeof c?.shape !== "string" || c.shape.trim() === "" || SYNTH_BENCH_RE.test(c.shape) || retiredSchemaTargets.has(c.shape))) return false
     }
     return true
   }
@@ -413,8 +413,21 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
     const rootShape = targetToInput.get(target) ?? ""
     if (!isProjectableInputShape(rootShape) || (activeCountByIn.get(rootShape) ?? 0) >= MAX_ACTIVE_SCHEMAS_PER_INPUT) continue
     const emittedRows = fullPool.filter((r) => r.role === "described" && r.shape === target && typeof r.root === "string")
-    const posRoots = [...new Set(emittedRows.filter((r) => !failedSelsAll.has(String(r.selection_ref))).map((r) => String(r.root)))].slice(0, 3)
-    const negRoots = [...new Set(emittedRows.filter((r) => failedSelsAll.has(String(r.selection_ref))).map((r) => String(r.root)))].slice(0, 3)
+    const badRootIds = new Set<string>()
+    for (const r of fullPool) {
+      if (r.shape === "outcome" && Number(r.r) === 0) {
+        for (const ref of [r.input_refs].flat().map(String)) {
+          const refRow = fullById.get(ref)
+          if (typeof refRow?.root === "string") badRootIds.add(refRow.root)
+          for (const rr of [refRow?.input_refs].flat().map(String)) if (fullById.has(rr)) badRootIds.add(rr)
+        }
+      }
+      if (r.shape === "failure" && typeof r.root === "string" && r.ends === "stall") badRootIds.add(r.root)
+      if (r.shape === "selection" && typeof r.root === "string" && failedSelsAll.has(r.id)) badRootIds.add(r.root)
+    }
+    const isBadRow = (r: Row) => failedSelsAll.has(String(r.selection_ref)) || badRootIds.has(String(r.root))
+    const posRoots = [...new Set(emittedRows.filter((r) => !isBadRow(r)).map((r) => String(r.root)))].slice(0, 3)
+    const negRoots = [...new Set(emittedRows.filter((r) => isBadRow(r)).map((r) => String(r.root)))].slice(0, 3)
     superposedFindings.push({
       shape: GAP_SHAPE,
       gap_id: `topology:superposed:${rootShape}:conflict-schema-${target.slice(0, 24)}`,

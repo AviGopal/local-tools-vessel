@@ -1,5 +1,5 @@
 // git_worktree: creates fresh unprivileged change clones under walkTreesDir from local mirror/super copies.
-import { mkdirSync, statSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { currentProtectedList, gatePublicDir, git, protectedListAt, vesselGit } from "./git-commit.js";
@@ -7,6 +7,64 @@ import { agentWritableDir } from "./shell-privilege.js";
 import { withClones } from "./clones-lock.js";
 import { walkTreesDir } from "./tool-roots.js";
 import { containmentZones, SCOPE_REL, scopeEntryFor, type Env } from "./write-containment.js";
+
+/**
+ * Symlink root and nested sub-package node_modules from the live runtime copy into a worktree or check directory.
+ * Never fails if a repo has no runtime node_modules (e.g. super or a pure-stdlib repo).
+ */
+export function linkRuntimeNodeModules(runtimeRoot: string, repoName: string, targetDir: string): void {
+  const runtimeRepoDir = join(runtimeRoot, repoName);
+  const rootSrc = existsSync(join(runtimeRepoDir, "node_modules"))
+    ? join(runtimeRepoDir, "node_modules")
+    : (repoName === "super" && existsSync(join(runtimeRoot, "local-tools-vessel", "node_modules"))
+      ? join(runtimeRoot, "local-tools-vessel", "node_modules")
+      : null);
+  const linkOne = (src: string, dst: string) => {
+    try {
+      try { if (lstatSync(dst).isSymbolicLink() || existsSync(dst)) rmSync(dst, { recursive: true, force: true }); } catch {}
+      symlinkSync(src, dst);
+    } catch {}
+  };
+  if (rootSrc) linkOne(rootSrc, join(targetDir, "node_modules"));
+  if (!existsSync(runtimeRepoDir)) return;
+  let entries: string[] = [];
+  try { entries = readdirSync(targetDir); } catch { return; }
+  for (const name of entries) {
+    if (name === ".git" || name === "node_modules") continue;
+    const subDir = join(targetDir, name);
+    try { if (!statSync(subDir).isDirectory()) continue; } catch { continue; }
+    if (!existsSync(join(subDir, "package.json"))) continue;
+    const subSrc = join(runtimeRepoDir, name, "node_modules");
+    if (existsSync(subSrc)) linkOne(subSrc, join(subDir, "node_modules"));
+  }
+}
+
+/** Build NODE_PATH and PATH pointing at runtime/<repo>/node_modules (and nested <subpkg>/node_modules) without polluting worktree cwd. */
+export function runtimeNodeEnv(runtimeRoot: string, repoName: string, basePath = ""): Record<string, string> {
+  const runtimeRepoDir = join(runtimeRoot, repoName);
+  const nms: string[] = [];
+  const rootNm = existsSync(join(runtimeRepoDir, "node_modules"))
+    ? join(runtimeRepoDir, "node_modules")
+    : (repoName === "super" && existsSync(join(runtimeRoot, "local-tools-vessel", "node_modules"))
+      ? join(runtimeRoot, "local-tools-vessel", "node_modules")
+      : null);
+  if (rootNm) nms.push(rootNm);
+  if (existsSync(runtimeRepoDir)) {
+    try {
+      for (const name of readdirSync(runtimeRepoDir)) {
+        if (name === ".git" || name === "node_modules") continue;
+        const subNm = join(runtimeRepoDir, name, "node_modules");
+        if (existsSync(subNm)) nms.push(subNm);
+      }
+    } catch {}
+  }
+  if (nms.length === 0) return {};
+  const bins = nms.map((nm) => join(nm, ".bin")).filter((b) => existsSync(b));
+  return {
+    NODE_PATH: nms.join(":"),
+    ...(bins.length > 0 ? { PATH: basePath ? `${bins.join(":")}:${basePath}` : bins.join(":") } : {}),
+  };
+}
 
 export { walkTreesDir };
 const NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
