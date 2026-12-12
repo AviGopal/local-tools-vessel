@@ -478,6 +478,10 @@ const externalConsumersOf = (pool: TraceRow[]): Map<string, Array<{ consumerCall
     if ((r.shape === "outcome" || r.role === "detector" || r.role === "person") && Number(r.r) === 1) {
       for (const id of [r.input_refs ?? []].flat()) add(id, r.seq)
     }
+    if (r.shape === "hop" && r.role === "walk" && r.phase === "ended" && (r.output as { shape?: unknown; pushed?: unknown } | undefined)?.shape === "gitLand" && (r.output as { pushed?: unknown }).pushed === true) {
+      add(r.call_id, r.seq)
+      add(r.id, r.seq)
+    }
     if (r.shape === "gapObservation" || (r.shape === "hop" && r.phase === "ended" && (r.output as { shape?: unknown } | undefined)?.shape === "gapObservation")) {
       const o = (r.shape === "gapObservation" ? r : r.output) as Record<string, unknown>
       if (isCodeObs(o) || isOpObs(o)) {
@@ -522,6 +526,10 @@ export const closedEpisodes = (pool: TraceRow[]): Map<string, string> => {
     if (r.role === "detector" && r.shape === "gapObservation") addPassingObs(r, r.seq, true)
     if (r.role === "walk" && r.shape === "hop" && r.phase === "ended" && typeof r.output === "object" && r.output !== null && (r.output as Record<string, unknown>).shape === "gapObservation") addPassingObs(r.output as Record<string, unknown>, r.seq, false)
     if (r.shape === "outcome" && (r.role === "person" || r.role === "detector") && Number(r.r) === 1) for (const id of [r.input_refs].flat().map(String)) for (const root of [byId.get(id)?.input_refs].flat().map(String)) if (byId.has(root)) out.set(root, out.get(root) ?? root)
+    if (r.role === "walk" && r.shape === "hop" && r.phase === "ended" && typeof r.output === "object" && r.output !== null && (r.output as Record<string, unknown>).shape === "gitLand" && (r.output as Record<string, unknown>).pushed === true) {
+      const sel = byId.get(String(r.selection_ref ?? "")), rid = typeof sel?.root === "string" ? sel.root : ""
+      if (rid !== "" && byId.get(rid)?.shape !== "gap" && !pIdx.rejectedIds.has(rid)) out.set(rid, out.get(rid) ?? rid)
+    }
     if (r.role === "detector" && r.shape !== "outcome" && Number(r.r) === 1) for (const id of [r.input_refs].flat().map(String)) if (byId.has(id)) out.set(id, out.get(id) ?? id)
   }
   return out

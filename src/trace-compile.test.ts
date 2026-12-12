@@ -1174,4 +1174,43 @@ describe("A3 trace_compile deterministic sub-chain compiler", () => {
     expect(written.some((r) => r.gap_id === "gate-candidate-widening-1" && r.status === "open" && r.walkable === false)).toBe(true)
     expect(written.some((r) => r.gap_id === "failing-test-real")).toBe(false)
   })
+
+  test("[MUST-FAIL] traceCompile compiles reusable chains from detector-graded novelty asks and gitLand { pushed: true } autonomous landings", async () => {
+    let seq = 2000
+    const row = (shape: string, role: string, extra: Record<string, unknown> = {}): TraceRow => ({ shape, role, id: `mh-${++seq}`, seq, ...extra })
+
+    // 1. Detector-graded external novelty ask -> outcome { role: "detector", r: 1 }
+    const novAsk = row("world_changed", "detector", { target: "https://example.org/feed.json" })
+    const sNov = row("selection", "walk", { root: novAsk.id, a: "run/ephemeral" })
+    const h1s = row("hop", "walk", { phase: "started", kind: "run", call_id: "c-nov1", selection_ref: sNov.id, pointer_type: "target_inspect", args: { target: "https://example.org/feed.json" } })
+    const h1e = row("hop", "walk", { phase: "ended", kind: "run", call_id: "c-nov1", selection_ref: sNov.id, output: { shape: "targetDescriptor", endpoint: "/feed.json" } })
+    const a1 = row("targetDescriptor", "walk", { call_id: "c-nov1", selection_ref: sNov.id, endpoint: "/feed.json", input_refs: [novAsk.id] })
+    const h2s = row("hop", "walk", { phase: "started", kind: "run", call_id: "c-nov2", selection_ref: sNov.id, pointer_type: "target_probe", args: { endpoint: "/feed.json", format: "json" }, bound: [{ from: a1.id }] })
+    const h2e = row("hop", "walk", { phase: "ended", kind: "run", call_id: "c-nov2", selection_ref: sNov.id, output: { shape: "probeObservation", ok: true } })
+    const a2 = row("probeObservation", "walk", { call_id: "c-nov2", selection_ref: sNov.id, ok: true, input_refs: [novAsk.id, a1.id] })
+    const sAns = row("selection", "walk", { root: novAsk.id, a: "produce/answer/ch1" })
+    const ans = row("answer", "described", { selection_ref: sAns.id, text: "Feed checked", uses: [a2.id], input_refs: [novAsk.id, a2.id] })
+    const detOut = row("outcome", "detector", { r: 1, input_refs: [novAsk.id, ans.id] })
+
+    const mintedNov: Array<Record<string, unknown>> = []
+    const rNov = await traceCompile({
+      selection_ref: "sel-tc-nov",
+      rows: [row("stability", "records", { keeps_up: true }), novAsk, sNov, h1s, h1e, a1, h2s, h2e, a2, sAns, ans, detOut],
+    }, { write: async (x) => { mintedNov.push(x); return true } })
+    expect(rNov.written).toBe(1)
+
+    // 2. Ungraded operator ask that landed a verified gitLand { pushed: true }
+    const opAsk = row("world_changed", "operator", { repo: "local-tools-vessel" })
+    const sOp = row("selection", "walk", { root: opAsk.id, a: "run/ephemeral" })
+    const l1s = row("hop", "walk", { phase: "started", kind: "run", call_id: "c-op1", selection_ref: sOp.id, pointer_type: "git_worktree", args: { repo: "local-tools-vessel" } })
+    const l1e = row("hop", "walk", { phase: "ended", kind: "run", call_id: "c-op1", selection_ref: sOp.id, output: { shape: "gitWorktree", cwd: "/wt/r1" } })
+    const l2s = row("hop", "walk", { phase: "started", kind: "run", call_id: "c-op2", selection_ref: sOp.id, pointer_type: "git_land", args: { cwd: "/wt/r1" } })
+    const l2e = row("hop", "walk", { phase: "ended", kind: "run", call_id: "c-op2", selection_ref: sOp.id, output: { shape: "gitLand", pushed: true, head: "a".repeat(40) } })
+    const mintedLand: Array<Record<string, unknown>> = []
+    const rLand = await traceCompile({
+      selection_ref: "sel-tc-land",
+      rows: [row("stability", "records", { keeps_up: true }), opAsk, sOp, l1s, l1e, l2s, l2e],
+    }, { write: async (x) => { mintedLand.push(x); return true } })
+    expect(rLand.written).toBe(1)
+  })
 })
