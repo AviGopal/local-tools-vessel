@@ -1,5 +1,5 @@
 // git_worktree: creates fresh unprivileged change clones under walkTreesDir from local mirror/super copies.
-import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { currentProtectedList, gatePublicDir, git, protectedListAt, vesselGit } from "./git-commit.js";
@@ -91,10 +91,10 @@ export async function makeWorktree(repo: string, env: Env = process.env, fromCwd
   if (!base || !superBase || !origin || !branch || branch === "HEAD") return { error: `the copy of ${repo} has no branch, HEAD or origin to clone from` };
   const trees = walkTreesDir(env);
   mkdirSync(trees, { recursive: true, mode: 0o755 });
-  return withClones(() => freshClone(trees, repo, base, superBase, origin, branch, source, fromCwd));
+  return withClones(() => freshClone(trees, repo, base, superBase, origin, branch, source, env, fromCwd));
 }
 
-async function freshClone(trees: string, repo: string, base: string, superBase: string, origin: string, branch: string, source: string, fromCwd?: string): Promise<Worktree> {
+async function freshClone(trees: string, repo: string, base: string, superBase: string, origin: string, branch: string, source: string, env: Env, fromCwd?: string): Promise<Worktree> {
   const id = `${repo}-${Date.now().toString(36)}-${crypto.randomUUID().slice(0, 8)}`, cwd = agentWritableDir(join(trees, id));
   const steps: string[][] = [
     ["clone", "--quiet", "--no-hardlinks", "--no-checkout", "--upload-pack=git -c 'safe.directory=*' upload-pack", source, cwd],
@@ -121,6 +121,12 @@ async function freshClone(trees: string, repo: string, base: string, superBase: 
       else { await git(["-C", cwd, "reset", "--hard", "HEAD"], tmpdir()); carried = { carry_conflict: true }; }
     }
   }
+  try {
+    const excludeFile = join(cwd, ".git", "info", "exclude");
+    const cur = existsSync(excludeFile) ? readFileSync(excludeFile, "utf8") : "";
+    const add = ["node_modules", "ui/node_modules"].filter((p) => !cur.split("\n").includes(p));
+    if (add.length > 0) appendFileSync(excludeFile, `${cur.endsWith("\n") || cur === "" ? "" : "\n"}${add.join("\n")}\n`);
+  } catch {}
   return { shape: "gitWorktree", cwd, repo, branch, base, super_base: superBase, origin_url: origin, ...carried, ...(await committedTree(cwd)) };
 }
 

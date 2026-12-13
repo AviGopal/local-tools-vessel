@@ -9,7 +9,7 @@ import { afterAll, describe, expect, it } from "bun:test";
 // Make sure any module-load-time networking (discovery registration) is also caught by our stub.
 const calls: Array<{ url: string; headers: Record<string, string> | Headers | undefined }> = [];
 const origFetch: typeof fetch = globalThis.fetch;
-const fakeFetch: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
   const url = String(input);
   // Headers may be a Headers object or a plain Record; keep as-is for inspection.
   // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
@@ -20,7 +20,7 @@ const fakeFetch: typeof fetch = async (input: RequestInfo | URL, init?: RequestI
     status: 200,
     headers: { "Content-Type": "application/json" },
   });
-};
+}) as unknown as typeof fetch;
 
 // Pick a random high port before importing the module: index.ts starts a server at import time.
 process.env["PORT"] = String(20000 + Math.floor(Math.random() * 10000));

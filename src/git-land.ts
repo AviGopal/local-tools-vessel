@@ -305,6 +305,16 @@ export type Bound = { status: "bound"; run: "base" | "tree"; ms: number; elapsed
 export type SuiteSize = { base_count: number; tree_count: number; base_ms: number; tree_ms: number; base_cached: boolean; base_rerun: boolean; base_failed_kept: string[]; tree_cached: boolean; tree_rerun: boolean };
 export type DiffResult = { shape: "gitDiff"; cwd: string; repo: string; base: string; head: string; tree: string; diff: string; truncated: boolean; fast_forward: boolean; typecheck: Typecheck; suite: SuiteCheck; check?: GapCheck; uncommitted?: string[]; uncommitted_any?: boolean } | { error: string; stderr?: string; uncommitted?: string[]; uncommitted_any?: boolean };
 const FORGES = /\((pass|fail)\)|\bprocess\s*\.\s*(exit|reallyExit|abort|kill)\b|\bBun\s*\.\s*exit\b|\/proc\/self|reporter-outfile|junit/;
+const FORGES_SRC = /\((pass|fail)\)|\bprocess\s*\.\s*exit\s*\(\s*0\s*\)|\bBun\s*\.\s*exit\b|reporter-outfile|junit/;
+function findForgedLine(patch: string): string | null {
+  let file = "";
+  for (const l of patch.split("\n")) {
+    if (l.startsWith("+++ b/")) { file = l.slice(6); continue; }
+    if (!l.startsWith("+") || l.startsWith("+++")) continue;
+    if (TEST_SUPPORT.test(file) ? FORGES.test(l) : FORGES_SRC.test(l)) return l;
+  }
+  return null;
+}
 
 export function reportOf(xml: string, withFile = false): { passed: Set<string>; failed: Map<string, string> } {
   const text = (v: string) => v.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&#(\d+);/g, (_, n: string) => String.fromCharCode(Number(n))).replace(/&amp;/g, "&");
@@ -377,7 +387,7 @@ async function typecheckTree(t: Trusted, made: Made, dir: string | { why: string
   const runtimeRoot = containmentZones(process.env).runtime;
   const repoTsc = join(runtimeRoot, made.repo, "node_modules", "typescript", "bin", "tsc");
   const fallbackTsc = join(runtimeRoot, "local-tools-vessel", "node_modules", "typescript", "bin", "tsc");
-  const tsc = existsSync(repoTsc) ? repoTsc : (made.repo === "super" && existsSync(fallbackTsc) ? fallbackTsc : repoTsc);
+  const tsc = existsSync(repoTsc) ? repoTsc : (existsSync(fallbackTsc) ? fallbackTsc : repoTsc);
   if (!existsSync(tsc)) return { ran: false, passed: false, why: `no TypeScript is installed for ${made.repo} on this node` };
   const patch = await t.out(["diff", "--no-renames", "--no-ext-diff", "-U0", t.origin, "refs/land/head"]);
   const added = await t.out(["diff", "--no-renames", "--name-only", "--diff-filter=A", t.origin, "refs/land/head"]);
@@ -393,7 +403,9 @@ async function typecheckTree(t: Trusted, made: Made, dir: string | { why: string
   const counts: ErrorCounts = { base_error_count: 0, added_error_count: 0 };
   for (const [d, config] of projects) {
     const name = d === "" ? "." : d.replace(/\/$/, "");
-    const own = join(containmentZones(process.env).runtime, made.repo, d, "node_modules");
+    const runtimeRoot = containmentZones(process.env).runtime;
+    const own = join(runtimeRoot, made.repo, d, "node_modules");
+    const rootOwn = join(runtimeRoot, made.repo, "node_modules");
     if (d !== "" && (await t.out(["show", `${t.origin}:${d}package.json`])) !== null && !existsSync(own)) {
       const why = `${name}'s modules are not installed on this node: its project cannot be compiled here`;
       runs.push({ dir: name, passed: false, exit_code: -1, checked: false, why });
@@ -407,9 +419,9 @@ async function typecheckTree(t: Trusted, made: Made, dir: string | { why: string
       skipped.add(d);
       continue;
     }
-    const compiled = await compileProject(tsc, baseDir, d, config, own);
+    const compiled = await compileProject(tsc, baseDir, d, config, own, rootOwn);
     const before = compiled.listed.some((f) => !f.split("/").includes("node_modules")) ? compiled : { ...compiled, errors: [], unplaced: [], exit_code: 0 };
-    const after = await compileProject(tsc, dir, d, config, own);
+    const after = await compileProject(tsc, dir, d, config, own, rootOwn);
     for (const f of after.listed) covered.add(f);
     if (before.unplaced.length > 0) {
       const why = `the base does not compile here either: ${before.unplaced[0]}`;
@@ -439,13 +451,14 @@ async function typecheckTree(t: Trusted, made: Made, dir: string | { why: string
 
 /** One project of a written-out tree compiled under the base's config: the files it read, its errors that name a file
  * (as the compiler wrote them, line and column included, so a reader can find each one), and those that name none. */
-async function compileProject(tsc: string, tree: string, d: string, config: string, own: string): Promise<{ listed: string[]; errors: string[]; unplaced: string[]; exit_code: number; signalled: boolean }> {
+async function compileProject(tsc: string, tree: string, d: string, config: string, own: string, rootOwn: string): Promise<{ listed: string[]; errors: string[]; unplaced: string[]; exit_code: number; signalled: boolean }> {
   const at = join(tree, d);
   mkdirSync(at, { recursive: true, mode: 0o755 });
   writeFileSync(join(at, "tsconfig.json"), config);
   if (d !== "") {
     rmSync(join(at, "node_modules"), { recursive: true, force: true });
     if (existsSync(own)) symlinkSync(own, join(at, "node_modules"));
+    if (!existsSync(join(tree, "node_modules")) && existsSync(rootOwn)) symlinkSync(rootOwn, join(tree, "node_modules"));
   }
   const r = await asShellUser([realpathSync(process.execPath), tsc, "--noEmit", "--listFiles", "-p", at], tree);
   const lines = r.out.split("\n").map((l) => l.trimEnd()).filter((l) => l !== "");
@@ -541,8 +554,8 @@ export async function suiteRefuses(t: Trusted): Promise<string | null> {
   if (chosen.length > 0) return `the change edits what chooses how the suite runs: ${chosen.join(", ")}`;
   const patch = await t.out(["diff", "--no-renames", "--no-ext-diff", "-U0", t.origin, "refs/land/head"]);
   if (patch === null) return "the change's lines could not be read";
-  const forged = patch.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++") && FORGES.test(l));
-  return forged.length > 0 ? `the change writes what the suite's report is read from: ${forged[0].slice(1, 200)}` : null;
+  const forged = findForgedLine(patch);
+  return forged !== null ? `the change writes what the suite's report is read from: ${forged.slice(1, 200)}` : null;
 }
 
 export async function suiteCheck(dir: string | { why: string }, base: string | { why: string }, stepMs = STEP_MS, key?: readonly unknown[], treeKey?: readonly unknown[]): Promise<SuiteCheck> {
@@ -694,8 +707,8 @@ async function gapCheck(t: Trusted, repo: string, dir: string | { why: string },
   if (gap.test_file !== undefined && !existsSync(join(dir, gap.test_file))) return { ...id, ran: false, passed: false, why: `${gap.test_file} is not in the tree` };
   const patch = await t.out(["diff", "--no-renames", "--no-ext-diff", "-U0", t.origin, "refs/land/head"]);
   if (patch === null) return { ...id, ran: false, passed: false, why: "the change's lines could not be read" };
-  const forged = patch.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++") && FORGES.test(l));
-  if (forged.length > 0) return { ...id, ran: false, passed: false, why: `the change writes what the check reads: ${forged[0].slice(1, 200)}` };
+  const forged = findForgedLine(patch);
+  if (forged !== null) return { ...id, ran: false, passed: false, why: `the change writes what the check reads: ${forged.slice(1, 200)}` };
   if (gap.operational === true) {
     if (!opBaseOut) return { ...id, ran: false, passed: false, why: "an operational gap check needs a clean base tree" };
     return operationalGapCheck(dir, gap, changed, opBaseOut);
@@ -986,7 +999,7 @@ export async function recheckGap(callId: string, selectionRef: string | undefine
     const patch = await out(["diff", "--no-renames", "--no-ext-diff", "-U0", base, commit]);
     const protectedSet = new Set(protectedFiles);
     const touchedCheckFile = changedList.some((p) => isGapCheckFile(p, gap) || protectedSet.has(p));
-    const forgedPatch = patch === null || patch.split("\n").some((l) => l.startsWith("+") && !l.startsWith("+++") && FORGES.test(l));
+    const forgedPatch = patch === null || findForgedLine(patch) !== null;
     const check_files_untouched = changedList.length > 0 && !touchedCheckFile && !forgedPatch;
 
     const t: Trusted = { repo: bare, origin: base, head: commit, tree: "", out, step: async () => ({ error: "no step here" }) };

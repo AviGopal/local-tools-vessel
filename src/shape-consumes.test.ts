@@ -144,7 +144,7 @@ describe("the rows each call takes", () => {
     for (const e of edges) {
       expect(`${e.field}: ${e.field in FILLED}`).toBe(`${e.field}: true`)
       if (e.shape in REAL) {
-        const pointer = { [e.field]: answers.get(e.shape)![e.from] }
+        const pointer = { [e.field]: answers.get(e.shape)![String(e.from)] }
         expect(`${e.name}.${e.field} ← ${e.shape}.${e.from} = ${String(pointer[e.field])}: ${FILLED[e.field]!(pointer[e.field])}`)
           .toBe(`${e.name}.${e.field} ← ${e.shape}.${e.from} = ${String(pointer[e.field])}: true`)
       } else {

@@ -65,6 +65,7 @@ export const SHAPE_INPUTS: Record<string, Schema> = {
   }),
   git_land: object(["cwd"], {
     cwd: { type: "string", minLength: 1, description: "The clone git_worktree made, with its change committed." },
+    call_id: { type: "string", description: "Optional call identifier echoed on the landing result." },
   }),
   gap_recheck: object(["call_id"], {
     call_id: { type: "string", minLength: 1, description: "call_id of the ended git_land call whose landed range to counterfactually re-verify." },
@@ -193,8 +194,8 @@ export const SHAPE_CONSUMES: Record<string, ShapeConsume[]> = {
   fs_edit: [{ shape: "fileContent", binds: { path: "path" } }],
   code_replace_lines: [{ shape: "codeReadResult", binds: { path: "path" } }],
   code_insert_after_line: [{ shape: "codeReadResult", binds: { path: "path" } }],
-  // A clone is committed in once git_worktree made it, or once a change there names it (the wrapper's cwd).
-  git_commit: ["gitWorktree", ...CHANGES].map((shape) => ({ shape, binds: { cwd: "cwd" } })),
+  // A clone is committed in once a change there names it (the wrapper's cwd).
+  git_commit: [...CHANGES, "gitWorktree"].map((shape) => ({ shape, binds: { cwd: "cwd" } })),
   git_diff: [{ shape: "gitCommitResult", binds: { cwd: "cwd" } }],
   // A landing takes the verdict judging the diff, as its precondition already says, and fills nothing from it: the verdict
   // names no clone. Declared, a step whose frontier is a verdict names the landing as the call that takes it, so the

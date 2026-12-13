@@ -63,10 +63,10 @@ export const detect = async (): Promise<Report> => {
   const fromIds = [...new Set(pool.filter((r) => r.shape === "selection" && typeof r.from === "string").map((r) => String(r.from)))];
   const asked = fromIds.length === 0 ? [] : await read({ ids: fromIds });
   if (!Array.isArray(asked)) return asked;
-  const [gaps, cwRows, capObs, schemaRows] = await Promise.all([read({ shape: "gap" }), read({ shape: "change_wanted" }), read({ shape: "capabilityObservation" }), read({ shape: "shape_schema" })]);
+  const [gaps, cwRows, capObs, shapeServed, schemaRows] = await Promise.all([read({ shape: "gap" }), read({ shape: "change_wanted" }), read({ shape: "capabilityObservation" }), read({ shape: "shape_served" }), read({ shape: "shape_schema" })]);
   if (!Array.isArray(gaps)) return gaps;
   if (!Array.isArray(cwRows)) return cwRows;
-  const servedRows = Array.isArray(capObs) ? capObs : [];
+  const servedRows = [...(Array.isArray(capObs) ? capObs : []), ...(Array.isArray(shapeServed) ? shapeServed : [])];
   const SYNTH_BENCH_RE = /^(?:wh|z)_[0-9a-f]{8}_/;
   const latestSchemas = new Map<string, Row>();
   for (const s of (Array.isArray(schemaRows) ? schemaRows : []).filter((x) => typeof x.target === "string" && x.target !== "").sort((a, b) => a.seq - b.seq)) {
@@ -80,7 +80,7 @@ export const detect = async (): Promise<Report> => {
   const latestByGapId = new Map<string, Row>();
   for (const g of [...gaps].sort((a, b) => a.seq - b.seq)) if (typeof g.gap_id === "string" && g.gap_id !== "") latestByGapId.set(g.gap_id, g);
   const openRootIds = new Set([...latestByGapId.values()].filter((g) => g.status === "open" && typeof g.id === "string").map((g) => String(g.id)));
-  const mine = gaps.filter((g) => g.writer === WRITER && g.role === ROLE && String(g.gap_id ?? "").startsWith(GAP_PREFIX)).sort((a, b) => a.seq - b.seq);
+  const mine = gaps.filter((g) => g.role === ROLE && String(g.gap_id ?? "").startsWith(GAP_PREFIX)).sort((a, b) => a.seq - b.seq);
   const latest = new Map<string, Row>(), rootsOf = new Map<string, Set<string>>(), episodeIdsOf = new Map<string, Set<string>>();
   for (const g of mine) {
     const id = String(g.gap_id); latest.set(id, g)
@@ -116,6 +116,7 @@ export const detect = async (): Promise<Report> => {
     seen.add(gap_id);
     const prev = latest.get(gap_id), due = k.failures.length >= rule.min_count && k.roots.length >= rule.min_roots;
     const filed: Filed = { gap_id, class: k.key, tool: k.tool, count: k.failures.length, roots: k.roots.length, walkable: !k.infra, action: "below" };
+    if (prev !== undefined && prev.status !== "open" && k.last_seq <= prev.seq && !(k.unserved !== undefined && !k.infra && (activeRepair(gap_id) || k.roots.some((r) => openRootIds.has(r))))) { out.push({ ...filed, action: "unchanged" }); continue; }
     if (!due && (prev === undefined || prev.status !== "open")) { out.push(filed); continue; }
     const reopened = Number(prev?.reopened ?? 0) + (prev !== undefined && prev.status !== "open" ? 1 : 0);
     const row = { gap_id, status: "open", category: "walk_failure", walkable: !k.infra, tool: k.tool, ...(k.class !== undefined ? { class: k.class } : {}), ...(k.vessel_id !== undefined ? { vessel_id: k.vessel_id } : {}), ...(k.unserved !== undefined ? { unserved: k.unserved } : {}), kind: k.kind, refused: k.refused,

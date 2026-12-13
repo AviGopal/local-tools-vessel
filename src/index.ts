@@ -13,7 +13,7 @@ import { containWrite, WRITE_CONTAINMENT_ERROR, WRITE_GRANT_FIELD } from "./writ
 import { containShell } from "./shell-containment.js";
 import { runAllowlistedScript } from "./script-runner.js";
 import { commitInClone } from "./git-commit.js";
-import { makeWorktree, runtimeNodeEnv, walkTreesDir } from "./git-worktree.js";
+import { linkRuntimeNodeModules, makeWorktree, runtimeNodeEnv, walkTreesDir } from "./git-worktree.js";
 import { reclaimWalkTrees } from "./walk-trees-reclaim.js";
 import { detect } from "./walk-failure-detect.js";
 import { traceCompile } from "./trace-compile.js";
@@ -464,9 +464,11 @@ const codeVerifyTypecheck: ResolverHandler = async (ctx) => {
   const cwd = pstr(ctx, "cwd"), script = pstr(ctx, "script") ?? "typecheck", bunCmd = pstr(ctx, "bun_cmd") ?? "bun";
   if (!cwd) return { error: "cwd is required" };
   try {
+    const resolvedCwd = resolvePath(DEFAULT_CWD, cwd);
+    const made = await madeClone(resolvedCwd).catch((e) => ({ error: String(e) }));
+    if (made && !("error" in made)) linkRuntimeNodeModules(RUNTIME_ROOT, made.repo, resolvedCwd);
     const r = await sh(`${bunCmd} run ${script}`, cwd), combined = `${r.stdout}\n${r.stderr}`, tail = combined.slice(-8192);
     const errorLines = tail.split("\n").filter((l) => /error TS\d+:/.test(l)).slice(0, 20);
-    const made = await madeClone(resolvePath(DEFAULT_CWD, cwd)).catch((e) => ({ error: String(e) }));
     const against = await errorsAgainstBase(combined, made, bunCmd, script, (c, d) => sh(c, d));
     return { shape: "codeTypecheckResult", cwd, script, exit_code: r.exit_code, ok: r.exit_code === 0, error_count: errorLines.length, error_lines: errorLines, ...against, output_tail: tail.slice(-1500) };
   } catch (e) { return { error: (e as Error).message }; }

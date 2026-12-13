@@ -233,7 +233,7 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
     if (!isProjectableInputShape(inShape)) continue
     if (!JSON.stringify(tpl.calls ?? []).includes("sig.in")) unparamByIn.set(inShape, [...(unparamByIn.get(inShape) ?? []), tpl])
   }
-  const callSummaryOf = (tpl: { calls?: unknown }): string => {
+  const callSummaryOf = (tpl: { calls?: unknown } | Row): string => {
     const cs = Array.isArray(tpl.calls) ? (tpl.calls as Array<{ shape?: unknown; pointer?: Record<string, unknown> }>) : []
     return cs.slice(0, 3).map((c) => {
       const vals = Object.entries(c.pointer ?? {}).filter(([, v]) => typeof v === "string" && v !== "").slice(0, 2).map(([k, v]) => `${k}=${String(v).slice(0, 48)}`).join(",")

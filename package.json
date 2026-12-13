@@ -4,7 +4,8 @@
   "private": true,
   "scripts": {
     "start": "bun src/index.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
   },
   "dependencies": {
     "@avigopal/ias-executor-ts": "file:../ias-executor-ts"
