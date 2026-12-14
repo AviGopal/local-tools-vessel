@@ -57,6 +57,7 @@ type PoolIndex = {
   byTree: Map<string, TraceRow[]>
 }
 const poolIdxCache = new WeakMap<TraceRow[], PoolIndex>()
+const strEntriesCache = new WeakMap<object, Array<[string, string]>>()
 const pushIdx = (m: Map<string, TraceRow[]>, k: string, r: TraceRow): void => {
   if (k === "") return
   const l = m.get(k)
@@ -292,6 +293,8 @@ const extractEpisodeSegments = (
   const FIELD_KEY = /^[A-Za-z_][A-Za-z0-9_-]*$/, segEsc = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
   const isFailedProbeOut = (o: Record<string, unknown>): boolean => o.ok === false || (typeof o.exit_code === "number" && o.exit_code !== 0)
   const strEntries = (row: Record<string, unknown>): Array<[string, string]> => {
+    const cached = strEntriesCache.get(row)
+    if (cached !== undefined) return cached
     const out: Array<[string, string]> = []
     const walk = (obj: Record<string, unknown>, prefix: string, depth: number): void => {
       if (depth > 4) return
@@ -313,7 +316,9 @@ const extractEpisodeSegments = (
       }
     }
     walk(row, "", 1)
-    return out.sort(([ka, a], [kb, b]) => (Number(/\s/.test(a)) - Number(/\s/.test(b))) || (b.length - a.length) || (Number(ka.includes(".")) - Number(kb.includes("."))))
+    const sorted = out.sort(([ka, a], [kb, b]) => (Number(/\s/.test(a)) - Number(/\s/.test(b))) || (b.length - a.length) || (Number(ka.includes(".")) - Number(kb.includes("."))))
+    strEntriesCache.set(row, sorted)
+    return sorted
   }
   const applyTok = (s: string, val: string, repl: () => string): string => {
     if (s === val) return repl()
@@ -499,7 +504,7 @@ const extractEpisodeSegments = (
     let changed = true
     while (changed && cur.length >= 2) {
       changed = false
-      for (let len = cur.length - 1; len >= 1 && !changed; len--) {
+      for (let len = Math.min(cur.length - 1, 8); len >= 1 && !changed; len--) {
         for (let start = 0; start + len <= cur.length; start++) {
           if (len === 1 && cur[start]!.shape === "activity_template") continue
           const sub = cur.slice(start, start + len)
@@ -592,17 +597,18 @@ const extractEpisodeSegments = (
       g = deduped.filter((_, idx) => keep.has(idx))
     }
     if (g.length === 0) continue
+    if (g.length > 20) g = g.slice(-20)
     if (opts?.includeSubSlices === true) {
+      const fg = foldExistingSubTemplates(g)
       const ranges: Array<[number, number]> = []
-      for (let len = g.length; len >= 1; len--) {
-        for (let start = 0; start + len <= g.length; start++) {
+      if (fg.length > 10 && fg.length <= 16) ranges.push([0, fg.length])
+      for (let len = Math.min(fg.length, 10); len >= 1; len--) {
+        for (let start = 0; start + len <= fg.length; start++) {
           ranges.push([start, start + len])
         }
       }
       for (const [start, end] of ranges) {
-        const rawSlice = g.slice(start, end)
-        const folded = foldExistingSubTemplates(rawSlice)
-        const res = compileSliceWithMeta(folded, g.length === 1 && opts?.allowUnboundSingleForAxis === true)
+        const res = compileSliceWithMeta(fg.slice(start, end), fg.length === 1 && opts?.allowUnboundSingleForAxis === true)
         if (res) {
           out.push({ tpl: res.tpl, segIdx, start, end, len: end - start, stepOuts: res.stepOuts, slotRows: res.slotRows })
         }
@@ -817,8 +823,11 @@ export const traceCompile = async (pointer: Record<string, unknown>, deps: { wri
   const offerRule = pool.filter((r) => r.shape === "credits" && r.role === "owner" && r.target === "activity_template").sort((a, b) => a.seq - b.seq).at(-1), offerAt = typeof offerRule?.offer_at === "number" && offerRule.offer_at >= 1 ? offerRule.offer_at : 1
   type GroupOcc = { epKey: string; rootId: string; segIdx: number; start: number; end: number; len: number; stepOuts?: Array<Record<string, unknown>>; slotRows?: Array<Record<string, unknown> | undefined> }
   const groups = new Map<string, { tpl: CompiledTemplate; keys: Set<string>; roots: string[]; occs: GroupOcc[] }>()
+  const yieldLoop = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
+  let epIdx = 0
   const candidateEpisodes = closedEpisodes(pool)
   for (const [rId, epKey] of candidateEpisodes) {
+    if (++epIdx % 4 === 0) await yieldLoop()
     for (const m of compileEpisodeSubChains(pool, rId)) {
       const k = canonicalKey(m.tpl.sig, m.tpl.calls)
       const g = groups.get(k) ?? { tpl: m.tpl, keys: new Set<string>(), roots: [], occs: [] }
@@ -839,7 +848,11 @@ export const traceCompile = async (pointer: Record<string, unknown>, deps: { wri
     if (r.shape === "selection" && typeof r.root === "string" && r.root !== "" && !candidateEpisodes.has(r.root)) losingRoots.add(r.root)
   }
   for (const rId of pIdx.rejectedIds) if (!candidateEpisodes.has(rId)) losingRoots.add(rId)
-  for (const rId of losingRoots) for (const m of compileEpisodeSubChains(pool, rId)) losingMatches.push(m)
+  const cappedLosing = [...losingRoots].slice(-25)
+  for (const rId of cappedLosing) {
+    if (++epIdx % 4 === 0) await yieldLoop()
+    for (const m of compileEpisodeSubChains(pool, rId)) losingMatches.push(m)
+  }
 
   const branchReady: Array<{ tpl: CompiledTemplate; keys: Set<string>; roots: string[]; occs: GroupOcc[] }> = []
   const coveredByBranch = new Set<string>()

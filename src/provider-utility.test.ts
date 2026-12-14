@@ -107,4 +107,31 @@ describe("local-tools numeric trace-compile and provider_utility evolution", () 
     expect(tpl?.sig?.where).toEqual([{ bound_shape: "hz_feed" }])
     expect(tpl?.calls?.some((c) => c.shape === "shape_bind")).toBe(false)
   })
+
+  test("[MUST-FAIL] traceCompile stays bounded (<250ms) on a 60-step episode with existing activity_templates in pool", async () => {
+    const existingTpl = {
+      id: "tpl-existing-1", seq: 1, t: ts(1), shape: "activity_template", role: "walk", writer: "walk-vessel",
+      sig: { in: ["world_changed"], out: ["stepOut"] },
+      calls: [{ shape: "step_tool", pointer: { arg: "{{ sig.in[0].what }}" } }],
+      input_refs: [],
+    }
+    const rows: Array<Record<string, unknown>> = [
+      existingTpl,
+      { id: "root-long", seq: 2, t: ts(2), shape: "world_changed", role: "person", writer: "u1", what: "long-debug", input_refs: [] },
+    ]
+    let s = 10
+    for (let i = 0; i < 60; i++) {
+      rows.push(
+        { id: `sel-${i}`, seq: s++, t: ts(s), shape: "selection", role: "walk", writer: "walk-vessel", root: "root-long", a: "call/step_tool", input_refs: ["root-long"] },
+        { id: `hs-${i}`, seq: s++, t: ts(s), shape: "hop", phase: "started", kind: "call", role: "walk", writer: "walk-vessel", root: "root-long", selection_ref: `sel-${i}`, call_id: `c-${i}`, pointer_type: "step_tool", args: { idx: i, cmd: `inspect-${i}` }, input_refs: ["root-long"] },
+        { id: `he-${i}`, seq: s++, t: ts(s), shape: "hop", phase: "ended", kind: "call", role: "walk", writer: "walk-vessel", root: "root-long", selection_ref: `sel-${i}`, call_id: `c-${i}`, pointer_type: "step_tool", output: { shape: "stepOut", ok: true, val: `out-${i}` }, input_refs: ["root-long"] },
+      )
+    }
+    rows.push({ id: "out-long", seq: s++, t: ts(s), shape: "outcome", role: "person", writer: "u1", root: "root-long", r: 1, input_refs: ["root-long"] })
+    const t0 = Date.now()
+    const res = await traceCompile({ rows, write: false })
+    const elapsed = Date.now() - t0
+    expect(res.ok).toBe(true)
+    expect(elapsed).toBeLessThan(250)
+  })
 })

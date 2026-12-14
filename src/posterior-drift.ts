@@ -279,7 +279,9 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
   }
   const settledByInShape = new Map<string, Array<{ rootId: string; epKey: string; skels: Set<string>; callStrings: string[] }>>()
   const axisGroups = new Map<string, { inShape: string; skel: string; allEps: Set<string>; byCanon: Map<string, Set<string>>; sampleTpls: Map<string, { calls: unknown }>; roots: Set<string>; callStringsByRoot: Map<string, string[]> }>()
+  let axisEpIdx = 0
   for (const [rId, epKey] of closedEpisodes(fullPool)) {
+    if (++axisEpIdx % 4 === 0) await new Promise<void>((resolve) => setTimeout(resolve, 0))
     const rr = fullById.get(rId), inShape = typeof rr?.shape === "string" ? rr.shape : ""
     if (!isProjectableInputShape(inShape)) continue
     const epSkels = new Set<string>()
