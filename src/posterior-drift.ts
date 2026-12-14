@@ -73,7 +73,7 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
   if (rows === undefined) {
     const headRes = await resolveRecords({ head: true }); if ("error" in headRes) return { shape: "posteriorDriftReport", error: headRes.error }
     head = Number(unwrap(headRes.body).at_seq ?? 0); const from4k = Math.max(0, head - 4000)
-    const bs = await Promise.all([readRows({ shape: "selection", after_seq: from4k }), readRows({ shape: "failure", after_seq: from4k }), readRows({ shape: GAP_SHAPE, stored: true }), readRows({ shape: "gapObservation", after_seq: from4k }), readRows({ shape: "hop", where: { phase: "ended" }, after_seq: from4k }), readRows({ shape: "activity_template" }), readRows({ shape: "rhythm" }), readRows({ shape: "walkTreesReclaim", after_seq: from4k }), readRows({ shape: "shape_schema" }), readRows({ shape: "outcome", limit: 100 }), readRows({ shape: "hop", where: { phase: "started" }, after_seq: from4k }), readRows({ where: { role: "person" }, after_seq: from4k }), readRows({ where: { role: "described" }, after_seq: from4k }), readRows({ where: { role: "walk" }, after_seq: from4k })])
+    const bs = await Promise.all([readRows({ shape: "selection", after_seq: from4k }), readRows({ shape: "failure", after_seq: from4k }), readRows({ shape: GAP_SHAPE, stored: true }), readRows({ shape: "gapObservation", after_seq: from4k }), readRows({ shape: "hop", where: { phase: "ended" }, after_seq: from4k }), readRows({ shape: "activity_template" }), readRows({ shape: "rhythm" }), readRows({ shape: "walkTreesReclaim", after_seq: from4k }), readRows({ shape: "shape_schema" }), readRows({ shape: "outcome", after_seq: from4k }), readRows({ shape: "hop", where: { phase: "started" }, after_seq: from4k }), readRows({ where: { role: "person" }, after_seq: from4k }), readRows({ where: { role: "described" }, after_seq: from4k }), readRows({ where: { role: "walk" }, after_seq: from4k }), readRows({ shape: "repository" }), readRows({ shape: "infra_window", after_seq: from4k }), readRows({ shape: "world_changed", after_seq: from4k })])
     for (const b of bs) if (!Array.isArray(b)) return { shape: "posteriorDriftReport", error: b.error }
     rows = [...(bs[0] as Row[]), ...(bs[1] as Row[])]; gapRows = bs[2] as Row[]; obsRows = [...(bs[3] as Row[]), ...(bs[4] as Row[]), ...(bs[7] as Row[])]; tplRows = bs[5] as Row[]; rhythmRows = bs[6] as Row[]; schemaRows = bs[8] as Row[]
     const pm = new Map<string, Row>(); for (const b of bs) for (const r of b as Row[]) pm.set(r.id, r)
@@ -448,8 +448,130 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
   const opVerified = new Set(obsRows.filter((r) => r.shape === "gapObservation" && r.role === "detector" && r.operational_verified === true && r.after === "passed").map((r) => `${String(r.gap_id)}|${String([r.input_refs].flat()[0] ?? "")}`))
   const failedSels = new Set(rows.filter(debitedFailure).map((r) => String(r.selection_ref)))
   const stalledRoots = new Set(rows.filter((r) => r.shape === "failure" && r.ends === "stall" && typeof r.root === "string").map((r) => String(r.root)))
+
+  // Provider utility evolution: detect sole/best shape providers whose 200 OK outputs repeatedly settle at r=0,
+  // open walkable provider_utility gaps (without `repo`, using `target_repo` + `vessel_id`), and close via gapObservation on r=1 recovery.
+  const repoByVessel = new Map<string, string>()
+  for (const r of fullPool.filter((x) => x.shape === "repository" && x.role === "owner" && x.retired !== true).sort((a, b) => a.seq - b.seq)) {
+    const repo = typeof r.repo === "string" ? r.repo : ""
+    const vid = typeof r.vessel_id === "string" && r.vessel_id !== "" ? r.vessel_id : repo
+    if (repo !== "" && vid !== "") repoByVessel.set(vid, repo)
+  }
+  const poolById = new Map(fullPool.map((r) => [r.id, r]))
+  const walkOutBySel = new Map<string, Row[]>()
+  const endedHopBySel = new Map<string, Row[]>()
+  const selsByRootId = new Map<string, Row[]>()
+  for (const r of fullPool) {
+    if (r.shape === "selection" && r.role === "walk" && typeof r.root === "string") {
+      const list = selsByRootId.get(r.root); if (list) list.push(r); else selsByRootId.set(r.root, [r])
+    }
+    if (typeof r.selection_ref === "string") {
+      if (r.shape === "hop" && r.phase === "ended") {
+        const list = endedHopBySel.get(r.selection_ref); if (list) list.push(r); else endedHopBySel.set(r.selection_ref, [r])
+      } else if (r.role === "walk" && r.shape !== "hop" && r.shape !== "selection" && r.shape !== "failure") {
+        const list = walkOutBySel.get(r.selection_ref); if (list) list.push(r); else walkOutBySel.set(r.selection_ref, [r])
+      }
+    }
+  }
+  type ProviderEp = { rootId: string; outSeq: number; outId: string; selId: string; r: 0 | 1 }
+  const epsByShapeProvider = new Map<string, Map<string, ProviderEp[]>>()
+  const settledOutcomes = fullPool
+    .filter((o) => o.shape === "outcome" && (o.role === "person" || o.role === "detector") && (o.r === 0 || o.r === 1) && o.why !== "superseded_novelty_ask")
+    .sort((a, b) => a.seq - b.seq)
+  for (const o of settledOutcomes) {
+    const rootId = typeof o.root === "string" && o.root !== ""
+      ? o.root
+      : [o.input_refs ?? []].flat().map(String).find((id) => { const ref = poolById.get(id); return ref !== undefined && (ref.shape === "world_changed" || ref.shape === "gap" || selsByRootId.has(id)) })
+    if (!rootId) continue
+    const epSels = (selsByRootId.get(rootId) ?? []).filter((s) => !failedSels.has(s.id) && String(s.a ?? "").startsWith("call/"))
+    const seenPair = new Set<string>()
+    for (const s of epSels) {
+      const shapeName = String(s.a).slice(5).split("@")[0] ?? ""
+      if (!shapeName || RESERVED_OPEN_TARGETS.has(shapeName)) continue
+      const outs = walkOutBySel.get(s.id) ?? []
+      const hops = endedHopBySel.get(s.id) ?? []
+      if (outs.length === 0 && hops.length === 0) continue
+      const okOut = outs.find((x) => x.ok !== false && typeof x.writer === "string" && x.writer !== "")
+      const providerVessel = typeof s.vessel_id === "string" && s.vessel_id !== ""
+        ? s.vessel_id
+        : okOut ? String(okOut.writer) : ""
+      if (!providerVessel) continue
+      const pk = `${shapeName}|${providerVessel}`
+      if (seenPair.has(pk)) continue
+      seenPair.add(pk)
+      let byProv = epsByShapeProvider.get(shapeName)
+      if (!byProv) { byProv = new Map(); epsByShapeProvider.set(shapeName, byProv) }
+      const list = byProv.get(providerVessel) ?? []
+      list.push({ rootId, outSeq: o.seq, outId: o.id, selId: s.id, r: o.r as 0 | 1 })
+      byProv.set(providerVessel, list)
+    }
+  }
+  const providerFindings: Array<Record<string, unknown>> = []
+  const providerClosures: Array<{ gid: string; g: Row; openEp: Row; opSel?: Row }> = []
+  for (const [shapeName, byProv] of epsByShapeProvider) {
+    // Identify sole or best active provider for shapeName
+    const ranked = [...byProv.entries()].map(([vessel, eps]) => {
+      const recent = eps.slice(-8)
+      const wins = recent.filter((e) => e.r === 1).length
+      const rate = recent.length > 0 ? wins / recent.length : 0
+      return { vessel, eps, rate }
+    }).sort((a, b) => (b.rate - a.rate) || (b.eps.length - a.eps.length))
+    const best = ranked[0]
+    if (!best) continue
+    const { vessel: providerVessel, eps } = best
+    const gid = `provider-utility:${providerVessel}:${shapeName}`
+    const prevG = latestGap.get(gid)
+    const openEp = latestOpen.get(gid)
+    if (prevG?.status === "open" && openEp) {
+      const matchingSels = fullPool
+        .filter((s) => s.shape === "selection" && s.role === "walk" && s.seq > openEp.seq && !failedSels.has(s.id) && (String(s.root) === openEp.id || [s.pool_refs, s.input_refs].flat().map(String).includes(openEp.id)))
+        .sort((a, b) => a.seq - b.seq)
+      const prefSel = matchingSels.filter((s) => String(s.a) === "call/git_land" || String(s.a).startsWith("run/")).at(-1)
+      const opSel = prefSel ?? matchingSels.at(-1)
+      const cutoffSeq = Math.max(openEp.seq, opSel?.seq ?? openEp.seq)
+      const postEps = eps.filter((e) => e.outSeq > cutoffSeq)
+      const postWins = postEps.filter((e) => e.r === 1).length
+      const postLosses = postEps.filter((e) => e.r === 0).length
+      if (postWins >= 2 && postWins > postLosses) {
+        providerClosures.push({ gid, g: prevG, openEp, opSel })
+      }
+      continue
+    }
+    const sinceSeq = prevG?.seq ?? 0
+    const recent = eps.filter((e) => e.outSeq > sinceSeq).slice(-8)
+    const wins = recent.filter((e) => e.r === 1).length
+    const losses = recent.filter((e) => e.r === 0).length
+    if (losses >= 3 && wins / (wins + losses) <= 0.25) {
+      const targetRepo = repoByVessel.get(providerVessel) ?? providerVessel
+      providerFindings.push({
+        shape: GAP_SHAPE,
+        gap_id: gid,
+        status: "open",
+        walkable: true,
+        category: "provider_utility",
+        severity: "medium",
+        vessel_id: providerVessel,
+        target_repo: targetRepo,
+        provided_shape: shapeName,
+        goal_vector: { gapObservation: 1, gitLand: 0.9 },
+        input_refs: recent.filter((e) => e.r === 0).slice(-3).map((e) => e.outId),
+        summary: `Shape "${shapeName}" provided by ${providerVessel} (target_repo: ${targetRepo}) returned 200 OK but settled at r=0 in ${losses}/${wins + losses} recent episodes. Improve how ${targetRepo} provides or structures "${shapeName}" so downstream episodes achieve r=1.`,
+      })
+    }
+  }
+
   let written = 0, closed = 0
   if (pointer.write !== false) {
+    for (const { gid, g, openEp, opSel } of providerClosures) {
+      const epKey = `${gid}|${openEp.id}`
+      if (opSel && !opVerified.has(epKey) && await writeFn({ shape: "gapObservation", gap_id: gid, operational_verified: true, verified_selection_ref: opSel.id, before: "failed", after: "passed", input_refs: [openEp.id, opSel.id] }, WRITER, "detector")) {
+        opVerified.add(epKey); written++
+      }
+      if (await writeFn({ ...stripMeta(g), status: "closed", walkable: false, closed_reason: "provider_utility_recovered" }, WRITER, "detector")) {
+        written++; closed++
+        latestGap.set(gid, { ...g, status: "closed" })
+      }
+    }
     for (const [gid, g] of latestGap) {
       if (gid.startsWith("topology:superposed:") || gid.startsWith("topology:axis:")) {
         const isAxis = gid.startsWith("topology:axis:")
@@ -512,7 +634,7 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
         : gid === "pull-sync-walk-trees-unreclaimed" && wtScan !== undefined && wtScan.total <= 50 ? { ...stripMeta(g), status: "closed", closed_reason: "walk_trees_reclaimed_below_threshold" } : undefined
       if (row && await writeFn(row, WRITER, "detector")) { written++; closed++ }
     }
-    for (const g of [...gaps, ...opFindings, ...gradFindings, ...superposedFindings]) if (latestGap.get(String(g.gap_id))?.status !== "open" && await writeFn(g, WRITER, "detector")) written++
+    for (const g of [...gaps, ...opFindings, ...gradFindings, ...superposedFindings, ...providerFindings]) if (latestGap.get(String(g.gap_id))?.status !== "open" && await writeFn(g, WRITER, "detector")) written++
   }
-  return { shape: "posteriorDriftReport", ok: true, findings, gaps_count: gaps.length, soundness_count: 0, operational_count: opFindings.length, graduation_count: gradFindings.length, topology_count: superposedFindings.length, closed, written }
+  return { shape: "posteriorDriftReport", ok: true, findings, gaps_count: gaps.length, soundness_count: 0, operational_count: opFindings.length, graduation_count: gradFindings.length, topology_count: superposedFindings.length, provider_utility_count: providerFindings.length, closed, written }
 }

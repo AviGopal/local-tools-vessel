@@ -299,10 +299,12 @@ const extractEpisodeSegments = (
         if (!FIELD_KEY.test(k) || META_KEYS.has(k)) continue
         const path = prefix ? `${prefix}.${k}` : k
         if (typeof v === "string" && v !== "") out.push([path, v])
+        else if (typeof v === "number" && Number.isFinite(v) && String(v).length >= 3) out.push([path, String(v)])
         else if (Array.isArray(v)) {
           for (let i = 0; i < Math.min(v.length, 6); i++) {
             const el = v[i]
             if (typeof el === "string" && el !== "") out.push([`${path}.${i}`, el])
+            else if (typeof el === "number" && Number.isFinite(el) && String(el).length >= 3) out.push([`${path}.${i}`, String(el)])
             else if (typeof el === "object" && el !== null && !Array.isArray(el)) walk(el as Record<string, unknown>, `${path}.${i}`, depth + 1)
           }
         } else if (typeof v === "object" && v !== null) {
@@ -333,9 +335,19 @@ const extractEpisodeSegments = (
     for (const { id, shape, row } of ctxRows) for (const [f, val] of strEntries(row)) { const next = applyTok(cur, val, () => onCtx(shape, f, id)); if (next !== cur) cur = next }
     return cur
   }
+  const mapScalar = (v: unknown, fn: (s: string) => string): unknown => {
+    if (typeof v === "string") return fn(v)
+    if (typeof v === "number" && Number.isFinite(v) && String(v).length >= 3) {
+      const orig = String(v), bound = fn(orig)
+      return bound !== orig ? bound : v
+    }
+    if (Array.isArray(v)) return v.map((el) => mapScalar(el, fn))
+    if (typeof v === "object" && v !== null) return Object.fromEntries(Object.entries(v as Record<string, unknown>).map(([k, val]) => [k, mapScalar(val, fn)]))
+    return v
+  }
   const bindStepArgs = (st: Step, prev: Step[], ctxRows: Array<{ id: string; shape: string; row: Record<string, unknown> }>, onCtx: (shape: string, field: string, rowId: string) => string): Record<string, unknown> =>
     Object.fromEntries(Object.entries(st.rawArgs).map(([k, v]) => {
-      const b = mapStr(v, (s) => bindSegmentStr(s, prev, ctxRows, onCtx))
+      const b = mapScalar(v, (s) => bindSegmentStr(s, prev, ctxRows, onCtx))
       if (typeof b === "string" && !b.includes("{{") && typeof st.out[k] === "string") {
         const echo = bindSegmentStr(st.out[k] as string, [], ctxRows, onCtx)
         if (echo.includes("{{")) return [k, echo]
