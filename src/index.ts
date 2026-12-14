@@ -238,7 +238,7 @@ const boundedShellResolver: ResolverHandler = async (ctx) => {
   if (!command) return { error: "command is required" };
   const timeoutSec = Number((ctx.body as Record<string, unknown>)?.timeout ?? 10);
   if (!Number.isFinite(timeoutSec) || timeoutSec <= 0) return { error: "timeout must be a positive number" };
-  const cwd = runDir(str(ctx.body, "impulse", "pointer", "cwd") ?? str(ctx.body, "cwd") ?? ((): string => { const d = "/workspace/tmp/bounded-shell"; try { if (!existsSync(dirname(d))) mkdirSync(dirname(d), { recursive: true, mode: 0o755 }); agentWritableDir(d); } catch {} return d; })());
+  const cwd = runDir(str(ctx.body, "impulse", "pointer", "cwd") ?? str(ctx.body, "cwd") ?? ((): string => { const d = join(DEFAULT_CWD, "tmp/bounded-shell"); try { if (!existsSync(dirname(d))) mkdirSync(dirname(d), { recursive: true, mode: 0o755 }); agentWritableDir(d); } catch {} return d; })());
   const rawCwd = str(ctx.body, "impulse", "pointer", "cwd") ?? str(ctx.body, "cwd"), sv = containShell(command, resolvePath(cwd), { env: process.env, rawCwd: rawCwd ?? cwd, grant: pointerField(ctx, WRITE_GRANT_FIELD) });
   if (!sv.ok) { console.error(`[local-tools] bounded_shell ${sv.reason} (${cmdRef(command)})`); return { error: sv.reason, cwd }; }
   const testClass = isTestClassCommand(command), slot = testClass ? await acquireTestSlotOrWait(command.slice(0, 80)) : null;

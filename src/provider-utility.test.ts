@@ -70,4 +70,41 @@ describe("local-tools numeric trace-compile and provider_utility evolution", () 
     expect(out2.some((r) => r.shape === "gapObservation" && r.operational_verified === true && r.verified_selection_ref === "sel-land")).toBe(true)
     expect(out2.some((r) => r.shape === "gap" && r.gap_id === "provider-utility:horizon-vessel:ext_feed" && r.status === "closed")).toBe(true)
   })
+
+  test("[MUST-FAIL] posteriorDriftCheck attributes detector world_changed bound_shape r=0 streaks, suppresses pre-infra_window losses, and traceCompile attaches sig.where on detector bound_shape roots", async () => {
+    const mkDetLoss = (idx: number, base: number) => [
+      { id: `dw-${idx}`, seq: base + 0, t: ts(base + 0), shape: "world_changed", role: "detector", writer: "horizon-vessel", bound_shape: "hz_feed", what: `tick ${idx}`, input_refs: [] },
+      { id: `do-${idx}`, seq: base + 1, t: ts(base + 1), shape: "outcome", role: "detector", writer: "horizon-vessel", root: `dw-${idx}`, r: 0, input_refs: [`dw-${idx}`] },
+    ]
+    const repoRow = { id: "rp-hz", seq: 1, t: ts(1), shape: "repository", role: "owner", writer: "owner", repo: "horizon-vessel", vessel_id: "horizon-vessel", branch: "dev", input_refs: [] }
+    const lossRows = [repoRow, ...mkDetLoss(1, 10), ...mkDetLoss(2, 20), ...mkDetLoss(3, 30)]
+
+    const openOut: Array<Record<string, unknown>> = []
+    await posteriorDriftCheck({ rows: lossRows, write: true }, { write: async (r) => { openOut.push(r); return true } })
+    expect(openOut.some((r) => r.shape === "gap" && r.gap_id === "provider-utility:horizon-vessel:hz_feed" && r.walkable === true)).toBe(true)
+
+    const infraRow = { id: "iw-1", seq: 40, t: ts(40), shape: "infra_window", role: "owner", writer: "owner", installed: [{ repo: "horizon-vessel", vessel: "horizon-vessel" }], input_refs: [] }
+    const suppressedOut: Array<Record<string, unknown>> = []
+    await posteriorDriftCheck({ rows: [...lossRows, infraRow], write: true }, { write: async (r) => { suppressedOut.push(r); return true } })
+    expect(suppressedOut.some((r) => r.gap_id === "provider-utility:horizon-vessel:hz_feed")).toBe(false)
+
+    const mkDetWin = (idx: number, base: number, itemId: number) => [
+      { id: `rw-${idx}`, seq: base + 0, t: ts(base + 0), shape: "world_changed", role: "detector", writer: "horizon-vessel", bound_shape: "hz_feed", observed: [itemId, itemId + 1], input_refs: [] },
+      { id: `sb-${idx}`, seq: base + 1, t: ts(base + 1), shape: "selection", role: "walk", writer: "walk-vessel", root: `rw-${idx}`, a: "call/shape_bind", input_refs: [`rw-${idx}`] },
+      { id: `hbs-${idx}`, seq: base + 2, t: ts(base + 2), shape: "hop", phase: "started", kind: "call", role: "walk", writer: "walk-vessel", root: `rw-${idx}`, selection_ref: `sb-${idx}`, call_id: `cb-${idx}`, pointer_type: "shape_bind", args: { shape_name: `hz_one_${idx}`, target: `https://example.test/${idx}` }, input_refs: [`rw-${idx}`] },
+      { id: `hbe-${idx}`, seq: base + 3, t: ts(base + 3), shape: "hop", phase: "ended", kind: "call", role: "walk", writer: "walk-vessel", root: `rw-${idx}`, selection_ref: `sb-${idx}`, call_id: `cb-${idx}`, pointer_type: "shape_bind", output: { shape: "boundShape", shape_name: `hz_one_${idx}` }, input_refs: [`rw-${idx}`] },
+      { id: `si-${idx}`, seq: base + 4, t: ts(base + 4), shape: "selection", role: "walk", writer: "walk-vessel", root: `rw-${idx}`, a: "call/hz_item", input_refs: [`rw-${idx}`] },
+      { id: `his-${idx}`, seq: base + 5, t: ts(base + 5), shape: "hop", phase: "started", kind: "call", role: "walk", writer: "walk-vessel", root: `rw-${idx}`, selection_ref: `si-${idx}`, call_id: `ci-${idx}`, pointer_type: "hz_item", args: { id: itemId }, input_refs: [`rw-${idx}`] },
+      { id: `hie-${idx}`, seq: base + 6, t: ts(base + 6), shape: "hop", phase: "ended", kind: "call", role: "walk", writer: "walk-vessel", root: `rw-${idx}`, selection_ref: `si-${idx}`, call_id: `ci-${idx}`, pointer_type: "hz_item", output: { shape: "hzItemOut", title: `t-${itemId}` }, input_refs: [`rw-${idx}`] },
+      { id: `ro-${idx}`, seq: base + 7, t: ts(base + 7), shape: "outcome", role: "detector", writer: "horizon-vessel", root: `rw-${idx}`, r: 1, input_refs: [`rw-${idx}`] },
+    ]
+    const tcWritten: Array<Record<string, unknown>> = []
+    await traceCompile({ rows: [...mkDetWin(1, 100, 50888574), ...mkDetWin(2, 130, 50889233)], write: true, selection_ref: "sel-tc-det" }, {
+      write: async (r) => { tcWritten.push(r); return true },
+    })
+    const tpl = tcWritten.find((r) => r.shape === "activity_template") as { sig?: { where?: unknown }; calls?: Array<{ shape: string }> } | undefined
+    expect(tpl).toBeDefined()
+    expect(tpl?.sig?.where).toEqual([{ bound_shape: "hz_feed" }])
+    expect(tpl?.calls?.some((c) => c.shape === "shape_bind")).toBe(false)
+  })
 })

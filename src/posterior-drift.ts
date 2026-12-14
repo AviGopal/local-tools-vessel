@@ -457,6 +457,17 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
     const vid = typeof r.vessel_id === "string" && r.vessel_id !== "" ? r.vessel_id : repo
     if (repo !== "" && vid !== "") repoByVessel.set(vid, repo)
   }
+  const latestInfraSeqByRepo = new Map<string, number>()
+  for (const r of fullPool) {
+    if (r.shape !== "infra_window" || r.role !== "owner" || r.retired === true || r.retracted === true) continue
+    const repos = [
+      ...[r.installed ?? []].flat().map((x) => (typeof x === "object" && x !== null ? String((x as { repo?: unknown }).repo ?? "") : "")),
+      ...[r.repos ?? []].flat().map(String),
+    ].filter(Boolean)
+    for (const rp of repos) {
+      if (r.seq > (latestInfraSeqByRepo.get(rp) ?? 0)) latestInfraSeqByRepo.set(rp, r.seq)
+    }
+  }
   const poolById = new Map(fullPool.map((r) => [r.id, r]))
   const walkOutBySel = new Map<string, Row[]>()
   const endedHopBySel = new Map<string, Row[]>()
@@ -485,6 +496,17 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
     if (!rootId) continue
     const epSels = (selsByRootId.get(rootId) ?? []).filter((s) => !failedSels.has(s.id) && String(s.a ?? "").startsWith("call/"))
     const seenPair = new Set<string>()
+    const recordPair = (shapeName: string, providerVessel: string, selId: string) => {
+      if (!shapeName || !providerVessel || RESERVED_OPEN_TARGETS.has(shapeName)) return
+      const pk = `${shapeName}|${providerVessel}`
+      if (seenPair.has(pk)) return
+      seenPair.add(pk)
+      let byProv = epsByShapeProvider.get(shapeName)
+      if (!byProv) { byProv = new Map(); epsByShapeProvider.set(shapeName, byProv) }
+      const list = byProv.get(providerVessel) ?? []
+      list.push({ rootId, outSeq: o.seq, outId: o.id, selId, r: o.r as 0 | 1 })
+      byProv.set(providerVessel, list)
+    }
     for (const s of epSels) {
       const shapeName = String(s.a).slice(5).split("@")[0] ?? ""
       if (!shapeName || RESERVED_OPEN_TARGETS.has(shapeName)) continue
@@ -495,15 +517,11 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
       const providerVessel = typeof s.vessel_id === "string" && s.vessel_id !== ""
         ? s.vessel_id
         : okOut ? String(okOut.writer) : ""
-      if (!providerVessel) continue
-      const pk = `${shapeName}|${providerVessel}`
-      if (seenPair.has(pk)) continue
-      seenPair.add(pk)
-      let byProv = epsByShapeProvider.get(shapeName)
-      if (!byProv) { byProv = new Map(); epsByShapeProvider.set(shapeName, byProv) }
-      const list = byProv.get(providerVessel) ?? []
-      list.push({ rootId, outSeq: o.seq, outId: o.id, selId: s.id, r: o.r as 0 | 1 })
-      byProv.set(providerVessel, list)
+      recordPair(shapeName, providerVessel, s.id)
+    }
+    const rootRow = poolById.get(rootId)
+    if (rootRow?.shape === "world_changed" && rootRow.role === "detector" && typeof rootRow.bound_shape === "string" && rootRow.bound_shape !== "" && typeof rootRow.writer === "string" && rootRow.writer !== "") {
+      recordPair(rootRow.bound_shape, rootRow.writer, rootId)
     }
   }
   const providerFindings: Array<Record<string, unknown>> = []
@@ -537,12 +555,12 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
       }
       continue
     }
-    const sinceSeq = prevG?.seq ?? 0
+    const targetRepo = repoByVessel.get(providerVessel) ?? providerVessel
+    const sinceSeq = Math.max(prevG?.seq ?? 0, latestInfraSeqByRepo.get(targetRepo) ?? 0)
     const recent = eps.filter((e) => e.outSeq > sinceSeq).slice(-8)
     const wins = recent.filter((e) => e.r === 1).length
     const losses = recent.filter((e) => e.r === 0).length
     if (losses >= 3 && wins / (wins + losses) <= 0.25) {
-      const targetRepo = repoByVessel.get(providerVessel) ?? providerVessel
       providerFindings.push({
         shape: GAP_SHAPE,
         gap_id: gid,

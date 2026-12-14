@@ -9,7 +9,7 @@ const ROOT_GATES = new Set(["outcome", "world_changed", "gap", "request_acts"]),
 const STRIP_KEYS = new Set(["type", "writer", "role", "selection_ref", "input_refs", "vessel_id", "target_vessel_id"]), META_KEYS = new Set(["id", "t", "writer", "role", "shape", "selection_ref", "seq", "root", "pool_refs", "input_refs"])
 const hasScratchPath = (v: unknown): boolean => { const s = JSON.stringify(v); return s.includes("/walk-trees/") || s.includes("/tmp/") }
 const hasUnboundLiteral = (v: unknown): boolean => typeof v === "string" ? (v.length > 0 && !v.includes("{{")) : Array.isArray(v) ? v.some(hasUnboundLiteral) : typeof v === "object" && v !== null ? Object.values(v as Record<string, unknown>).some(hasUnboundLiteral) : false
-const ONE_OFF_SHAPES = new Set(["fs_edit", "fs_write", "code_replace_lines", "code_insert_after_line", "code_add_import", "git_commit"])
+const ONE_OFF_SHAPES = new Set(["fs_edit", "fs_write", "code_replace_lines", "code_insert_after_line", "code_add_import", "git_commit", "shape_bind"])
 const EPHEMERAL_ID = /\b[0-9a-f]{32,64}\b|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
 const isOneOffLiteralStep = (shape: string, ptr: Record<string, unknown>): boolean => {
   if (shape === "activity_template" && typeof ptr.template_ref === "string" && ptr.template_ref !== "") return false
@@ -301,7 +301,7 @@ const extractEpisodeSegments = (
         if (typeof v === "string" && v !== "") out.push([path, v])
         else if (typeof v === "number" && Number.isFinite(v) && String(v).length >= 3) out.push([path, String(v)])
         else if (Array.isArray(v)) {
-          for (let i = 0; i < Math.min(v.length, 6); i++) {
+          for (let i = 0; i < Math.min(v.length, 12); i++) {
             const el = v[i]
             if (typeof el === "string" && el !== "") out.push([`${path}.${i}`, el])
             else if (typeof el === "number" && Number.isFinite(el) && String(el).length >= 3) out.push([`${path}.${i}`, String(el)])
@@ -434,12 +434,20 @@ const extractEpisodeSegments = (
       return (rid ? byId.get(rid) : undefined) ?? ctxRows.find((c) => c.shape === sh)?.row
     })
     const stepOuts = g.map((s) => s.out)
-    if (calls.length >= 2) return { tpl: { sig: { in: sigIn, out: sigOut }, calls }, stepOuts, slotRows }
+    const detBoundWhere = (rootRow?.role === "detector" && typeof rootRow.bound_shape === "string" && rootRow.bound_shape !== "" && sigIn.includes(rootRow.shape))
+      ? sigIn.map((sh) => (sh === rootRow.shape ? { bound_shape: rootRow.bound_shape } : null))
+      : undefined
+    const mkSig = () => ({ in: sigIn, out: sigOut, ...(detBoundWhere ? { where: detBoundWhere } : {}) })
+    if (calls.length >= 2) return { tpl: { sig: mkSig(), calls }, stepOuts, slotRows }
     if (calls.length === 1) {
       const hasInputParam = JSON.stringify(calls[0]!.pointer).includes("{{ sig.in[")
       const allNonWalkInputs = [...slotRowIds.values()].every((rid) => rid === rootId || byId.get(rid)?.role === "described")
       const verdictGated = prevVerdict !== undefined && Number(prevVerdict.r) === 1
-      if ((hasInputParam && (allNonWalkInputs || verdictGated)) || (allowUnboundSingle && slotRowIds.size === 0)) return { tpl: { sig: { in: sigIn, out: sigOut }, calls }, stepOuts, slotRows }
+      if ((hasInputParam && (allNonWalkInputs || verdictGated)) || (allowUnboundSingle && slotRowIds.size === 0)) return { tpl: { sig: mkSig(), calls }, stepOuts, slotRows }
+      const NON_COMPILABLE_SINGLE = new Set(["record_read", "record_summary", "uiViewState", "human_surface:ui_view", "vesselRegistry", "vesselList", "vesselCapability", "shapeProducers", "shapeDescriptions", "shape_bind"])
+      if (detBoundWhere && !NON_COMPILABLE_SINGLE.has(calls[0]!.shape)) {
+        return { tpl: { sig: mkSig(), calls }, stepOuts, slotRows }
+      }
     }
     return undefined
   }
