@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Groups walk failures into normalized structural classes from row fields & redacted tool bodies.
+import { Row } from "./walk-failure-classes";
 export type Row = { id: string; seq: number; shape: string; role?: string; [k: string]: unknown }
 export const STALL = "stall"
 export const UNUSED = "unused"
