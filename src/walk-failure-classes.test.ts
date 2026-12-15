@@ -106,6 +106,16 @@ describe("walk failure classes", () => {
     expect(k.map((c) => c.infra)).toEqual([false, true])
   })
 
+  test("[MUST-FAIL] a failure wrapped in a {\"failure\":{\"body\":…}} envelope never splits its class: the same refusal, once wrapped with per-call spend telemetry and once raw, is one class", () => {
+    const refusal = 'pointer.type "git_show" is not in reads shape_inputs; choose one of the callable types in shape_inputs'
+    const rows = [...call("w1", "request", {}, { status: 422, blames: "request", refused: "schema", body: refusal }),
+      ...call("w2", "request", {}, { status: 422, blames: "request", refused: "schema", body: JSON.stringify({ failure: { status: 422, body: refusal, spend: { stop_reason: "stop", model: "openai/gpt-4o-mini", fallback_from: "z-ai/glm-5.3", input_tokens: 9967, cost_usd: 0.00155385 } } }) })]
+    const k = classesOf(rows)
+    expect(k).toHaveLength(1)
+    expect(k[0]).toMatchObject({ tool: "request", refused: "schema", roots: ["w1", "w2"] })
+  })
+
+
   test("[MUST-FAIL] C2: produce classes keep their target: the same fields on answer and on request are two classes", () => {
     const prod = (target: string, body: string): Row[] => {
       const s = { id: `s${++n}`, seq: n, shape: "selection", role: "walk", root: "w1", a: `produce/${target}/ch1` }
