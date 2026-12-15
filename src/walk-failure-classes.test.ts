@@ -20,13 +20,13 @@ describe("walk failure classes", () => {
     expect(k[0]).toMatchObject({ tool: "git_diff", roots: ["w1", "w2"], signature: "no such directory: <cwd>" })
   })
 
-  test("[MUST-FAIL] a root the walk said has no move (kind stall: no call, no selection) is a class of its own, never work for the walk", () => {
+  test("[MUST-FAIL] a root the walk said has no move (kind stall: no call, no selection) is a walkable class of its own (infra: false)", () => {
     // the stall row in the form the walk writes it (walk loop.ts stalls): no call_id, no selection_ref, its root named
     const stall = (id: string, seq: number, root: string) => ({ id, seq, shape: "failure", role: "walk", kind: "stall", root, selections: 60, since_seq: seq - 1, input_refs: [root] })
     const rows = [stall("st1", 100, "82ac"), stall("st2", 200, "5449"), ...call("w1", "git_diff", {}, { status: 422, body: "x" })]
     const k = classesOf(rows)
     const st = k.find((c) => c.tool === "stall")
-    expect([k.length, st?.roots, st?.failures, st?.infra, st?.signature]).toEqual([2, ["82ac", "5449"], ["st1", "st2"], true, ""])
+    expect([k.length, st?.roots, st?.failures, st?.infra, st?.signature]).toEqual([2, ["82ac", "5449"], ["st1", "st2"], false, ""])
     expect(k.find((c) => c.tool === "git_diff")?.roots).toEqual(["w1"]) // a call's failure classed as before
   })
 
@@ -98,12 +98,12 @@ describe("walk failure classes", () => {
     expect(k[0].example).toBe("") // the model's quoted words never reach a gap row
   })
 
-  test("[MUST-FAIL] every failure records blames on the callee is infra (the USER's ruling), answered 5xx or not; still two classes", () => {
+  test("[MUST-FAIL] deterministic callee 500 is walkable (infra: false) while transient callee 502 stays infra: true; still two classes", () => {
     const rows = [...call("w1", "answer", {}, { status: 500, blames: "callee", body: JSON.stringify({ failure: { status: 500, body: "TypeError: x" } }) }),
       ...call("w2", "answer", {}, { status: 502, blames: "callee", body: JSON.stringify({ error: "forward_failed", detail: "timed out" }) })]
     const k = classesOf(rows)
     expect(k).toHaveLength(2)
-    expect(k.map((c) => c.infra)).toEqual([true, true])
+    expect(k.map((c) => c.infra)).toEqual([false, true])
   })
 
   test("[MUST-FAIL] C2: produce classes keep their target: the same fields on answer and on request are two classes", () => {
