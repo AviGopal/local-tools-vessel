@@ -53,13 +53,13 @@ export const classesOf = (pool: Row[], ownRoots: Map<ClassKey, ReadonlySet<strin
       ...flatArgs(sent),
       ["call_id", String(f.call_id)], ["selection_ref", String(f.selection_ref)],
       ...[f.input_refs].flat().filter((x) => typeof x === "string").map((x, i) => [`input_ref.${i}`, String(x)] as [string, string]),
+    ]
     const raw = typeof f.body === "string" ? f.body : JSON.stringify(f.body ?? "")
     let body = raw
     try {
       const p = JSON.parse(raw) as { failure?: { body?: unknown } }
       if (typeof p?.failure?.body === "string") body = p.failure.body
     } catch { /* not a JSON envelope: class the raw body as before */ }
-    const body = typeof f.body === "string" ? f.body : JSON.stringify(f.body ?? "")
     const produce = String(sel?.a ?? "").startsWith("produce/") || h?.kind === "produce"
     const named = !produce && typeof f.class === "string" && f.class !== "" ? f.class : undefined
     const signature = produce || named !== undefined ? "" : signatureOf(body, known)
