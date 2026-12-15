@@ -39,7 +39,28 @@ const debitedFailure = (r: Row): boolean => {
 }
 const stripMeta = (g: Row): Record<string, unknown> => { const out = Object.fromEntries(Object.entries(g).filter(([k]) => !SKIP_META.has(k))); if (typeof out.meta === "object" && out.meta !== null && !Array.isArray(out.meta)) out.meta = Object.fromEntries(Object.entries(out.meta as Record<string, unknown>).filter(([k]) => k !== "read_as_fact" && k !== "fields_omitted")); return out }
 
-export const detectPosteriorDrift = (rows: Row[], windowRows = 400): { findings: Array<{ cell: string; repeats: number; open_gap: boolean }>; gaps: Array<Record<string, unknown>> } => {
+const betaUB95 = (a: number, b: number): number => {
+  const s = a + b
+  if (s <= 0) return 1
+  const m = a / s, v = (a * b) / (s * s * (s + 1))
+  return Math.min(1, m + 1.96 * Math.sqrt(Math.max(0, v)))
+}
+const resolveDriftRepo = (cell: string, repoByVessel?: Map<string, string>): string => {
+  const move = cell.split("|")[0] ?? cell
+  if (move.startsWith("call/")) {
+    const at = move.indexOf("@")
+    if (at >= 0) {
+      const v = move.slice(at + 1).split("/")[0] ?? ""
+      if (v && repoByVessel?.has(v)) return repoByVessel.get(v)!
+      if (v) return v
+    }
+    return "local-tools-vessel"
+  }
+  if (move.startsWith("produce/")) return "described-shape-vessel"
+  if (move.startsWith("run/")) return "local-tools-vessel"
+  return "walk-vessel"
+}
+export const detectPosteriorDrift = (rows: Row[], windowRows = 400, repoByVessel?: Map<string, string>): { findings: Array<{ cell: string; repeats: number; open_gap: boolean }>; gaps: Array<Record<string, unknown>> } => {
   const head = rows.reduce((m, r) => Math.max(m, r.seq), 0), cutoff = Math.max(0, head - windowRows), failedSels = new Set(rows.filter(debitedFailure).map((r) => String(r.selection_ref)))
   const stagnant = new Map<string, { cell: string; count: number; lastPost?: { alpha: number; beta: number }; selIds: string[] }>()
   for (const s of rows.filter((r) => r.shape === "selection" && r.role === "walk" && r.seq >= cutoff && failedSels.has(r.id)).sort((a, b) => a.seq - b.seq)) {
@@ -51,7 +72,7 @@ export const detectPosteriorDrift = (rows: Row[], windowRows = 400): { findings:
     rec.lastPost = { alpha: p.alpha, beta: p.beta }; rec.selIds.push(s.id); stagnant.set(cell, rec)
   }
   const hit = [...stagnant.values()].filter((x) => x.count >= 3)
-  return { findings: hit.map((x) => ({ cell: x.cell, repeats: x.count, open_gap: true })), gaps: hit.map((x) => ({ shape: GAP_SHAPE, gap_id: `posterior-drift:${x.cell.slice(0, 64)}`, status: "open", walkable: false, category: "posterior_drift", severity: "medium", summary: `Failed selection cell "${x.cell}" repeated ${x.count}x without posterior movement`, input_refs: x.selIds.slice(-3) })) }
+  return { findings: hit.map((x) => ({ cell: x.cell, repeats: x.count, open_gap: true })), gaps: hit.map((x) => ({ shape: GAP_SHAPE, gap_id: `posterior-drift:${x.cell.slice(0, 64)}`, status: "open", walkable: true, repo: resolveDriftRepo(x.cell, repoByVessel), category: "posterior_drift", severity: "medium", summary: `Failed selection cell "${x.cell}" repeated ${x.count}x without posterior movement`, input_refs: x.selIds.slice(-3) })) }
 }
 
 const passObsSeqByGap = (rows: Row[]): Map<string, number> => {
@@ -136,7 +157,7 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
     }
     return true
   }
-  const gradFindings: Array<Record<string, unknown>> = [], superposedFindings: Array<Record<string, unknown>> = []
+  const gradFindings: Array<Record<string, unknown>> = [], superposedFindings: Array<Record<string, unknown>> = [], decayedTpls: Row[] = []
   const earnedTpls = tplRows.filter((t) => (t.role === "walk" || t.role === "described") && t.retired !== true && !scheduledTpls.has(t.id))
   const statsByTpl = new Map<string, { n?: number; alpha?: number; beta?: number; from?: string }>()
   const statsBySchema = new Map<string, { n?: number; alpha?: number; beta?: number; from?: string }>()
@@ -154,10 +175,17 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
     earnedTpls.forEach((tpl, i) => {
       const st = (tpl.own_stats as { n?: number; alpha?: number; beta?: number; from?: string } | undefined) ?? posts?.[i]
       if (st) statsByTpl.set(tpl.id, st)
-      if (!st || st.from === "kind" || st.from === "none" || !isGraduatableTpl(tpl)) return
+      if (!st || st.from === "kind" || st.from === "none") return
       const a = Number(st.alpha ?? 1), b = Number(st.beta ?? 1), n = typeof st.n === "number" ? Number(st.n) : Math.max(0, a + b - 2)
+      if (n >= 6 && betaUB95(a, b) < 0.25) {
+        decayedTpls.push(tpl)
+        return
+      }
+      if (!isGraduatableTpl(tpl)) return
       const gid = `graduation:${tpl.id.slice(0, 16)}`, prevG = latestGap.get(gid)
-      if (n >= 8 && a / (a + b) >= 0.85 && prevG?.closed_reason !== "counterfactual_gap_recheck_passed" && (passObs.get(gid) ?? -1) <= Number(prevG?.seq ?? -1)) gradFindings.push({ shape: GAP_SHAPE, gap_id: gid, status: "open", walkable: true, category: "resolver_graduation", severity: "low", template_ref: tpl.id, summary: `Compiled activity_template ${tpl.id} reached n=${n.toFixed(0)} and mean=${(a / (a + b)).toFixed(2)} (>= 0.85); graduate into a deterministic resolver.` })
+      if (n >= 4 && a / (a + b) >= 0.80 && prevG?.closed_reason !== "counterfactual_gap_recheck_passed" && (passObs.get(gid) ?? -1) <= Number(prevG?.seq ?? -1)) {
+        gradFindings.push({ shape: GAP_SHAPE, gap_id: gid, status: "open", walkable: true, repo: "horizon-vessel", category: "resolver_graduation", severity: "low", template_ref: tpl.id, summary: `Compiled activity_template ${tpl.id} reached n=${n.toFixed(0)} and mean=${(a / (a + b)).toFixed(2)} (>= 0.80); graduate into a deterministic resolver.` })
+      }
     })
     activeDescSchemas.forEach((sch, j) => {
       const st = (sch.own_stats as { n?: number; alpha?: number; beta?: number; from?: string } | undefined) ?? posts?.[earnedTpls.length + j]
@@ -580,8 +608,60 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
     }
   }
 
+  // Fan-out / repeated-call graduation: when >= 2 credited (r=1) episodes sharing an input signature each invoke
+  // the same non-introspection shape >= 2 times, open a walkable resolver_graduation gap on horizon-vessel.
+  const fanoutByKey = new Map<string, { groupLabel: string; groupSlug: string; shape: string; roots: string[]; maxCount: number }>()
+  for (const o of settledOutcomes) {
+    if (o.r !== 1) continue
+    const rootId = typeof o.root === "string" && o.root !== ""
+      ? o.root
+      : [o.input_refs ?? []].flat().map(String).find((id) => { const ref = poolById.get(id); return ref !== undefined && (ref.shape === "world_changed" || ref.shape === "gap" || selsByRootId.has(id)) })
+    if (!rootId) continue
+    const rootRow = poolById.get(rootId)
+    if (!rootRow) continue
+    const bs = typeof rootRow.bound_shape === "string" && rootRow.bound_shape !== "" ? rootRow.bound_shape : ""
+    const groupLabel = bs ? `${rootRow.shape}(${bs})` : rootRow.shape
+    const groupSlug = (bs || rootRow.shape).replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 32)
+    const callCounts = new Map<string, number>()
+    for (const s of (selsByRootId.get(rootId) ?? []).filter((x) => !failedSels.has(x.id) && String(x.a ?? "").startsWith("call/"))) {
+      const sh = String(s.a).slice(5).split("@")[0] ?? ""
+      if (!sh || RESERVED_OPEN_TARGETS.has(sh) || SYNTH_BENCH_RE.test(sh) || (SHAPE_INPUTS[sh] as Record<string, unknown> | undefined)?.["x-introspection"] === true) continue
+      callCounts.set(sh, (callCounts.get(sh) ?? 0) + 1)
+    }
+    for (const [sh, cnt] of callCounts) {
+      if (cnt < 2) continue
+      const k = `${groupSlug}:${sh}`
+      const rec = fanoutByKey.get(k) ?? { groupLabel, groupSlug, shape: sh, roots: [], maxCount: 0 }
+      if (!rec.roots.includes(rootId)) rec.roots.push(rootId)
+      rec.maxCount = Math.max(rec.maxCount, cnt)
+      fanoutByKey.set(k, rec)
+    }
+  }
+  for (const rec of fanoutByKey.values()) {
+    if (rec.roots.length < 2) continue
+    const gid = `graduation:fanout:${rec.groupSlug}:${rec.shape}`.slice(0, 80)
+    const prevG = latestGap.get(gid)
+    if (prevG?.closed_reason === "counterfactual_gap_recheck_passed" || (passObs.get(gid) ?? -1) > Number(prevG?.seq ?? -1)) continue
+    gradFindings.push({
+      shape: GAP_SHAPE,
+      gap_id: gid,
+      status: "open",
+      walkable: true,
+      repo: "horizon-vessel",
+      category: "resolver_graduation",
+      severity: "medium",
+      repeated_shape: rec.shape,
+      evidence_episodes: rec.roots.slice(-3),
+      input_refs: rec.roots.slice(-3),
+      summary: `Credited episodes on ${rec.groupLabel} repeatedly invoke ${rec.shape} (up to ${rec.maxCount}x per episode across ${rec.roots.length} episodes); synthesize a typed graduated resolver in horizon-vessel/src/graduated/ verified against the recorded WAL episodes.`,
+    })
+  }
+
   let written = 0, closed = 0
   if (pointer.write !== false) {
+    for (const tpl of decayedTpls) {
+      if (await writeFn({ ...stripMeta(tpl), shape: "activity_template", retired: true }, WRITER, "detector")) written++
+    }
     for (const { gid, g, openEp, opSel } of providerClosures) {
       const epKey = `${gid}|${openEp.id}`
       if (opSel && !opVerified.has(epKey) && await writeFn({ shape: "gapObservation", gap_id: gid, operational_verified: true, verified_selection_ref: opSel.id, before: "failed", after: "passed", input_refs: [openEp.id, opSel.id] }, WRITER, "detector")) {
@@ -647,7 +727,7 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
       const row = g.category === "self_check" ? { shape: GAP_SHAPE, gap_id: g.gap_id, status: "closed", walkable: false, category: "self_check", closed_reason: "retired_self_check_detector" }
         : (passObs.get(gid) ?? -1) > Number(g.seq ?? 0) ? { ...stripMeta(g), status: "closed", closed_reason: "counterfactual_gap_recheck_passed" }
         : g.category === "code_soundness" ? { ...stripMeta(g), status: "closed", walkable: false, closed_reason: "retired_soundness_detector" }
-        : gid.startsWith("graduation:") && (!gradTpl || !isGraduatableTpl(gradTpl)) ? { ...stripMeta(g), status: "closed", walkable: false, closed_reason: "unserved_or_retired_template" }
+        : gid.startsWith("graduation:") && typeof g.template_ref === "string" && (!gradTpl || !isGraduatableTpl(gradTpl)) ? { ...stripMeta(g), status: "closed", walkable: false, closed_reason: "unserved_or_retired_template" }
         : g.category === "failing_test" && typeof g.summary === "string" && g.summary.startsWith("Not checkable here:") ? { ...stripMeta(g), status: "closed", walkable: false, closed_reason: "check_not_runnable" }
         : gid.startsWith("pull-sync-runtime-behind-clone-") ? { ...stripMeta(g), status: "closed", walkable: false, closed_reason: "superseded_by_pull_sync_convergence" }
         : g.category === "posterior_drift" && !activeDrift.has(gid) && (hasSels || head - Number(g.seq ?? 0) >= 60) ? { shape: GAP_SHAPE, gap_id: g.gap_id, status: "closed", walkable: false, category: "posterior_drift", closed_reason: "cell_no_longer_repeating_in_window" }

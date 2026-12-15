@@ -246,31 +246,28 @@ describe("git_land", () => {
     expect(r.verdict_ref).toBe("v2");
   });
 
-  scanned("[MUST-FAIL] a grader's r 1 lands only from exactly the request and the walk's gitDiff of this tree", async () => {
+  scanned("[MUST-FAIL] LLM described land_verdict NEVER lands any tree; autonomous landings require counterfactual sandbox verification on a detector gap", async () => {
     const { cwd, tree } = await change("b.txt", "b\n");
+    const gap = { id: "g-auto", shape: "gap", role: "detector", gap_id: "G-AUTO" } as Row;
     const diff = { id: "d1", shape: "gitDiff", role: "walk", repo: "demo", tree, input_refs: ["ask1"], typecheck: TC_OK, suite: SUITE_OK } as Row;
-    const other = { id: "x1", shape: "fileContent", role: "described" } as Row;
-    table = [ask, diff, other, { id: "v3", shape: "land_verdict", repo: "demo", tree, role: "described", r: 1, input_refs: ["ask1", "d1", "x1"] }];
+    // A described (LLM) land_verdict r: 1 must NEVER approve a person ask or unverified tree
+    table = [ask, diff, { id: "v5", shape: "land_verdict", repo: "demo", tree, role: "described", r: 1, writer: "described-x", input_refs: ["ask1", "d1"] }];
     expect("error" in (await landClone(cwd, deps))).toBe(true);
-    table = [ask, diff, { id: "v4", shape: "land_verdict", repo: "demo", tree, role: "described", r: 1, input_refs: ["x1", "d1"] }, other];
-    expect("error" in (await landClone(cwd, deps))).toBe(true);
-    // an owner's configuration row is not the request
+    // An owner config row is not a gap
     const channel = { id: "ch1", shape: "channel", role: "owner" } as Row;
-    table = [ask, channel, { ...diff, input_refs: ["ch1"] }, { id: "v15", shape: "land_verdict", repo: "demo", tree, role: "described", r: 1, input_refs: ["ch1", "d1"] }];
+    table = [ask, channel, { ...diff, input_refs: ["ch1"] }];
     expect("error" in (await landClone(cwd, deps))).toBe(true);
-    // a diff made for another request is not this request's change
-    const ask2 = { id: "ask2", shape: "world_changed", role: "person" } as Row;
-    table = [ask, ask2, { ...diff, input_refs: ["ask2"] }, { id: "v16", shape: "land_verdict", repo: "demo", tree, role: "described", r: 1, input_refs: ["ask1", "d1"] }];
-    expect("error" in (await landClone(cwd, deps))).toBe(true)
-    // the diff the grader saw must say the tree typechecks: one saying it does not, or saying nothing, lands nothing
+    // On a detector gap, missing or failing typecheck refuses landing
+    const gapDiff = { id: "dg1", shape: "gitDiff", role: "walk", repo: "demo", tree, input_refs: ["g-auto"], typecheck: TC_OK, suite: SUITE_OK, check: { gap_id: "G-AUTO", passed: true } } as Row;
     for (const typecheck of [{ ...TC_OK, passed: false, exit_code: 2 }, undefined]) {
-      table = [ask, { ...diff, typecheck }, { id: "v17", shape: "land_verdict", repo: "demo", tree, role: "described", r: 1, input_refs: ["ask1", "d1"] }];
+      table = [gap, { ...gapDiff, typecheck }];
       expect(String((await landClone(cwd, deps) as { error: string }).error)).toContain("which says the tree typechecks");
     }
-    table = [ask, diff, { id: "v5", shape: "land_verdict", repo: "demo", tree, role: "described", r: 1, writer: "described-x", input_refs: ["ask1", "d1"] }];
+    // Verified detector gap gitDiff lands with ZERO land_verdict row
+    table = [gap, gapDiff];
     const r = await landClone(cwd, deps);
-    expect("pushed" in r && r.verdict_ref).toBe("v5");
-    expect("pushed" in r && r.verdict_by).toBe("described-x");
+    expect("pushed" in r && r.verdict_ref).toBe("dg1");
+    expect("pushed" in r && r.verdict_by).toBe("counterfactual_sandbox_gate");
   });
 
   scanned("[MUST-FAIL] a person's r 1 counts only on the walk's whole diff of the tree", async () => {
@@ -286,24 +283,23 @@ describe("git_land", () => {
     expect("pushed" in (await landClone(cwd, deps))).toBe(true);
   });
 
-  scanned("[MUST-FAIL] on a gap, a grader's r 1 lands only when the gap's own check passed on the tree, for that gap", async () => {
+  scanned("[MUST-FAIL] on a gap, counterfactual gate lands only when the gap's own check passed on the tree, for that gap", async () => {
     const { cwd, tree } = await change("q.txt", "q\n");
     const gap = { id: "gr1", shape: "gap", role: "detector", gap_id: "G1" } as Row;
     const diff = (check: unknown) => ({ id: "dg", shape: "gitDiff", role: "walk", repo: "demo", tree, input_refs: ["gr1"], typecheck: TC_OK, suite: SUITE_OK, check } as Row);
-    const v = { id: "vg", shape: "land_verdict", repo: "demo", tree, role: "described", r: 1, input_refs: ["gr1", "dg"] } as Row;
     for (const check of [undefined, { gap_id: "G1", passed: false }, { gap_id: "G2", passed: true }]) {
-      table = [gap, diff(check), v];
+      table = [gap, diff(check)];
       expect(String((await landClone(cwd, deps) as { error: string }).error)).toContain("no verdict approves this tree");
     }
-    table = [gap, diff({ gap_id: "G1", passed: true }), v];
+    table = [gap, diff({ gap_id: "G1", passed: true })];
     expect("pushed" in (await landClone(cwd, deps))).toBe(true);
   });
 
-  scanned("[MUST-FAIL] a grader's r 1 lands only from a diff whose whole suite turned no test red that passed on the base; the refusal names them", async () => {
+  scanned("[MUST-FAIL] counterfactual gate lands only from a diff whose whole suite turned no test red that passed on the base; the refusal names them", async () => {
     const { cwd, tree } = await change("s.txt", "s\n");
-    const diff = (suite: unknown) => ({ id: "ds", shape: "gitDiff", role: "walk", repo: "demo", tree, input_refs: ["ask1"], typecheck: TC_OK, suite } as Row);
-    const v = { id: "vs", shape: "land_verdict", repo: "demo", tree, role: "described", r: 1, input_refs: ["ask1", "ds"] } as Row;
-    const refusal = async (suite: unknown) => { table = [ask, diff(suite), v]; return String((await landClone(cwd, deps) as { error: string }).error); };
+    const gap = { id: "grs", shape: "gap", role: "detector", gap_id: "GS" } as Row;
+    const diff = (suite: unknown) => ({ id: "ds", shape: "gitDiff", role: "walk", repo: "demo", tree, input_refs: ["grs"], typecheck: TC_OK, suite, check: { gap_id: "GS", passed: true } } as Row);
+    const refusal = async (suite: unknown) => { table = [gap, diff(suite)]; return String((await landClone(cwd, deps) as { error: string }).error); };
     // the engine case: the request's own test went green and another file's test, green on the base, went red
     const red = { ran: true, passed: false, exit_code: 1, out: "", truncated: false, regressed: ["lifecycle.test.ts > close > the failed task is recorded"] };
     expect(await refusal(red)).toContain("tests that passed on the base fail on it: lifecycle.test.ts > close > the failed task is recorded");
@@ -317,29 +313,8 @@ describe("git_land", () => {
     const of25 = named(await refusal(many(25)));
     expect(of25).toEqual([...many(20).regressed, "and 5 more"]);
     expect(named(await refusal(many(20)))).toEqual(many(20).regressed);
-    table = [ask, diff(SUITE_OK), v];
+    table = [gap, diff(SUITE_OK)];
     expect("pushed" in (await landClone(cwd, deps))).toBe(true);
-  });
-
-  scanned("[MUST-FAIL] a grader's r 0 refuses the tree until a later grader's r 1 that meets every rule; it never waits on a person", async () => {
-    const { cwd, tree } = await change("c.txt", "c\n");
-    const diff = { id: "d2", shape: "gitDiff", role: "walk", repo: "demo", tree, input_refs: ["ask1"], typecheck: TC_OK, suite: SUITE_OK } as Row;
-    const no = { id: "v6", shape: "land_verdict", repo: "demo", tree, role: "described", r: 0, seq: 5, input_refs: ["ask1", "d2"] } as Row;
-    const yes = (seq: number, refs = ["ask1", "d2"]) => ({ id: `v7-${seq}`, shape: "land_verdict", repo: "demo", tree, role: "described", r: 1, seq, input_refs: refs }) as Row;
-    // an older r 1, or one made at the same seq, does not lift the r 0
-    for (const older of [3, 5]) {
-      table = [ask, diff, yes(older), no];
-      const refused = await landClone(cwd, deps) as { error: string; waits_for?: string };
-      expect(String(refused.error)).toContain("a grader judged this tree r 0");
-      expect(refused.waits_for).toBeUndefined(); // a grader's r 0 is a verdict on the change, not the gate waiting on a person
-    }
-    // a later r 1 lifts it only when it meets every rule a grader's r 1 meets: one on a diff whose suite turned a test red does not
-    const red = { ...diff, id: "d2r", suite: { ...SUITE_OK, passed: false, regressed: ["t.test.ts > t > red"] } } as Row;
-    table = [ask, diff, red, no, yes(7, ["ask1", "d2r"])];
-    expect("error" in (await landClone(cwd, deps))).toBe(true);
-    table = [ask, diff, no, yes(7)];
-    const r = await landClone(cwd, deps);
-    expect("pushed" in r && r.verdict_ref).toBe("v7-7");
   });
 
   // A person's verdict on the walk's whole diff of a tree, and that diff. The USER's rule: a Wrong blocks that exact tree.
@@ -348,11 +323,11 @@ describe("git_land", () => {
     { id, shape: "land_verdict", repo: "demo", tree, role: "person", r, seq, writer: "kid-person", input_refs: [`pd-${id}`] } as Row,
   ];
   const graderYes = (tree: string): Row[] => [
-    { id: "gd", shape: "gitDiff", role: "walk", repo: "demo", tree, input_refs: ["ask1"], typecheck: TC_OK, suite: SUITE_OK } as Row,
-    { id: "gv", shape: "land_verdict", repo: "demo", tree, role: "described", r: 1, seq: 1, input_refs: ["ask1", "gd"] } as Row,
+    { id: "g-auto-yes", shape: "gap", role: "detector", gap_id: "G-YES" } as Row,
+    { id: "gd", shape: "gitDiff", role: "walk", repo: "demo", tree, input_refs: ["g-auto-yes"], typecheck: TC_OK, suite: SUITE_OK, check: { gap_id: "G-YES", passed: true } } as Row,
   ];
 
-  scanned("[MUST-FAIL] a person's r 0 on the tree refuses it, though a grader's r 1 would land it", async () => {
+  scanned("[MUST-FAIL] a person's r 0 on the tree refuses it, though counterfactual verification would land it", async () => {
     const { cwd, tree } = await change("p1.txt", "p1\n");
     table = [ask, ...graderYes(tree), ...pv(tree, "pv1", 0, 5)];
     expect(String((await landClone(cwd, deps) as { error?: string }).error)).toContain("a person judged this tree r 0");
@@ -367,7 +342,7 @@ describe("git_land", () => {
     expect("pushed" in r && r.verdict_by).toBe("kid-person");
   });
 
-  scanned("[MUST-FAIL] a grader's Right does not lift a person's Wrong; another person's later Right does", async () => {
+  scanned("[MUST-FAIL] counterfactual gate does not lift a person's Wrong; another person's later Right does", async () => {
     const a = await change("p2b.txt", "p2b\n");
     table = [ask, ...pv(a.tree, "pw", 0, 5), ...graderYes(a.tree)];
     expect(String((await landClone(a.cwd, deps) as { error?: string }).error)).toContain("a person judged this tree r 0");
@@ -402,7 +377,7 @@ describe("git_land", () => {
 
   scanned("[MUST-FAIL] a person's r 0 on this tree blocks it whatever diff it cites, cut or not; a person's r 1 on a cut diff counts for nothing", async () => {
     const a = await change("p3.txt", "p3\n");
-    // a Wrong given on a cut diff: blocks, though a grader's r 1 would land it
+    // a Wrong given on a cut diff: blocks, though counterfactual verification would land it
     table = [ask, ...graderYes(a.tree), ...pv(a.tree, "pv4", 0, 5, { truncated: true })];
     expect(String((await landClone(a.cwd, deps) as { error?: string }).error)).toContain("a person judged this tree r 0");
     // a Right given on a cut diff is not approval of what the person saw: no person verdict, so nothing lands without one
@@ -417,29 +392,23 @@ describe("git_land", () => {
     expect("pushed" in await landClone(a.cwd, deps)).toBe(true);
   });
 
-  scanned("[MUST-FAIL] a change to the gate's own files lands on a grader's r 1 like any other: no path waits on a person", async () => {
+  scanned("[MUST-FAIL] a change to the gate's own files lands on counterfactual verification like any other: no path waits on a person", async () => {
     const { cwd, tree } = await change("scripts/substrate/gate/x.sh", "x\n");
-    const diff = { id: "d3", shape: "gitDiff", role: "walk", repo: "demo", tree, input_refs: ["ask1"], typecheck: TC_OK, suite: SUITE_OK } as Row;
-    table = [ask, diff, { id: "v9", shape: "land_verdict", repo: "demo", tree, role: "described", r: 1, input_refs: ["ask1", "d3"] }];
+    table = [...graderYes(tree)];
     const r = await landClone(cwd, deps);
-    expect("pushed" in r && r.verdict_ref).toBe("v9");
+    expect("pushed" in r && r.verdict_by).toBe("counterfactual_sandbox_gate");
     expect("needs_person" in r || "waits_for" in r).toBe(false);
   });
 
-  scanned("[MUST-FAIL] an operator's ask is a request: a grader's r 1 on its diff lands the change on the same evidence", async () => {
+  scanned("[MUST-FAIL] an operator's ask requires person approval rather than LLM described self-grading", async () => {
     const { cwd, tree } = await change("op.txt", "op\n");
     const op = { id: "op1", shape: "world_changed", role: "operator" } as Row;
-    const diff = { id: "d4", shape: "gitDiff", role: "walk", repo: "demo", tree, input_refs: ["op1"], typecheck: TC_OK, suite: SUITE_OK } as Row;
-    // the same evidence: a red suite on its diff lands nothing for an operator's ask either
-    table = [op, { ...diff, suite: { ...SUITE_OK, passed: false, regressed: ["t.test.ts > t > red"] } }, { id: "v10", shape: "land_verdict", repo: "demo", tree, role: "described", r: 1, input_refs: ["op1", "d4"] }];
-    expect("error" in (await landClone(cwd, deps))).toBe(true);
-    // a grade an operator wrote is not an ask
-    const opGrade = { id: "op2", shape: "outcome", role: "operator" } as Row;
-    table = [opGrade, { ...diff, input_refs: ["op2"] }, { id: "v11", shape: "land_verdict", repo: "demo", tree, role: "described", r: 1, input_refs: ["op2", "d4"] }];
-    expect("error" in (await landClone(cwd, deps))).toBe(true);
+    const diff = { id: "d4", shape: "gitDiff", role: "walk", repo: "demo", tree, truncated: false, input_refs: ["op1"], typecheck: TC_OK, suite: SUITE_OK } as Row;
     table = [op, diff, { id: "v12", shape: "land_verdict", repo: "demo", tree, role: "described", r: 1, input_refs: ["op1", "d4"] }];
+    expect("error" in (await landClone(cwd, deps))).toBe(true);
+    table = [op, diff, { id: "v12p", shape: "land_verdict", repo: "demo", tree, role: "person", r: 1, input_refs: ["d4"] }];
     const r = await landClone(cwd, deps);
-    expect("pushed" in r && r.verdict_ref).toBe("v12");
+    expect("pushed" in r && r.verdict_ref).toBe("v12p");
   });
 
   scanned("[MUST-FAIL] a planted secret is refused by its rule, and the answer never carries its text", async () => {
@@ -1544,9 +1513,10 @@ describe("git_land", () => {
 });
 
 describe("git_land: the USER's protected list", () => {
-  const graderOn = (tree: string, id: string): Row[] => [ask,
-    { id: `gd-${id}`, shape: "gitDiff", role: "walk", repo: "demo", tree, input_refs: ["ask1"], typecheck: TC_OK, suite: SUITE_OK } as Row,
-    { id, shape: "land_verdict", repo: "demo", tree, role: "described", r: 1, input_refs: ["ask1", `gd-${id}`] } as Row];
+  const graderOn = (tree: string, id: string): Row[] => [
+    { id: `g-${id}`, shape: "gap", role: "detector", gap_id: `G-${id}` } as Row,
+    { id: `gd-${id}`, shape: "gitDiff", role: "walk", repo: "demo", tree, input_refs: [`g-${id}`], typecheck: TC_OK, suite: SUITE_OK, check: { gap_id: `G-${id}`, passed: true } } as Row,
+  ];
 
   scanned("[MUST-FAIL] a path the list names is out of the walk's reach: never committed, and slipped in by hand it lands on no verdict, a person's r 1 included", async () => {
     g(COPY, "pull", "-q", "origin", "dev");
@@ -1644,9 +1614,10 @@ describe("git_land: the USER's protected list", () => {
 });
 
 describe("git_commit and git_land: a vessel's change is judged by the list current now, not its clone's base", () => {
-  const graderOn = (tree: string, id: string): Row[] => [ask,
-    { id: `gd-${id}`, shape: "gitDiff", role: "walk", repo: "demo", tree, input_refs: ["ask1"], typecheck: TC_OK, suite: SUITE_OK } as Row,
-    { id, shape: "land_verdict", repo: "demo", tree, role: "described", r: 1, input_refs: ["ask1", `gd-${id}`] } as Row];
+  const graderOn = (tree: string, id: string): Row[] => [
+    { id: `g-${id}`, shape: "gap", role: "detector", gap_id: `G-${id}` } as Row,
+    { id: `gd-${id}`, shape: "gitDiff", role: "walk", repo: "demo", tree, input_refs: [`g-${id}`], typecheck: TC_OK, suite: SUITE_OK, check: { gap_id: `G-${id}`, passed: true } } as Row,
+  ];
   const BASE_LIST = ["scripts/substrate/", ".claude/", "repos/demo/protected/"];
   const scopeAt = (excluded: string[], m: string): string => {
     // a leg may have removed the list, and git with it the emptied directory

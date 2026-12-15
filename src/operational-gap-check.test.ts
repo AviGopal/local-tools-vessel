@@ -150,9 +150,7 @@ describe("operational gap check", () => {
 
       const diffRow: Row = { id: `diff-${gapId}`, shape: "gitDiff", role: "walk", repo: REPO, tree, input_refs: [gapRow.id],
         typecheck: diff.typecheck, suite: diff.suite, check: diff.check };
-      const verdictRow: Row = { id: `v-${gapId}`, shape: "land_verdict", repo: REPO, tree, role: "described", r: 1,
-        writer: "described-grader", input_refs: [gapRow.id, diffRow.id] };
-      table = [gapRow, diffRow, verdictRow];
+      table = [gapRow, diffRow];
 
       if (SCANNER) {
         const landed = await landClone(cwd, deps);

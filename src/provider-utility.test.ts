@@ -134,4 +134,40 @@ describe("local-tools numeric trace-compile and provider_utility evolution", () 
     expect(res.ok).toBe(true)
     expect(elapsed).toBeLessThan(250)
   })
+
+  test("[MUST-FAIL] Path 2 anti-cheating: zero ONE_OFF_SHAPES/NON_COMPILABLE_SINGLE blocklists, walkable posterior_drift, and fan-out graduation trigger", async () => {
+    const { readFileSync } = await import("node:fs")
+    const { join } = await import("node:path")
+    const tcSrc = readFileSync(join(import.meta.dir, "trace-compile.ts"), "utf8")
+    expect(tcSrc).not.toContain("ONE_OFF_SHAPES")
+    expect(tcSrc).not.toContain("NON_COMPILABLE_SINGLE")
+
+    const { detectPosteriorDrift } = await import("./posterior-drift")
+    const driftRows: any[] = [1, 2, 3].flatMap((i) => [
+      { id: `s-${i}`, seq: i * 2, shape: "selection", role: "walk", a: "call/demo_tool@horizon-vessel", cell: "call/demo_tool@horizon-vessel|x", cands: [{ id: "call/demo_tool@horizon-vessel" }], posts: [{ alpha: 1, beta: 2 }] },
+      { id: `f-${i}`, seq: i * 2 + 1, shape: "failure", role: "walk", selection_ref: `s-${i}`, blames: "request" },
+    ])
+    const drift = detectPosteriorDrift(driftRows)
+    expect(drift.gaps.length).toBe(1)
+    expect(drift.gaps[0]).toMatchObject({ walkable: true, repo: "horizon-vessel", category: "posterior_drift" })
+
+    const fanRows: any[] = []
+    let s = 1
+    for (const ep of [1, 2]) {
+      const rootId = `w-fan-${ep}`
+      fanRows.push({ id: rootId, seq: s++, shape: "world_changed", role: "detector", bound_shape: "hz_feed" })
+      for (const k of [1, 2, 3]) {
+        const sid = `sel-${ep}-${k}`
+        fanRows.push({ id: sid, seq: s++, shape: "selection", role: "walk", root: rootId, a: "call/hz_item" })
+        fanRows.push({ id: `he-${ep}-${k}`, seq: s++, shape: "hop", role: "walk", phase: "ended", selection_ref: sid, output: { shape: "hzItemResult", title: `Item ${ep}-${k}` } })
+      }
+      fanRows.push({ id: `out-${ep}`, seq: s++, shape: "outcome", role: "detector", root: rootId, r: 1, input_refs: [rootId] })
+    }
+    const writes: Array<Record<string, unknown>> = []
+    const rep = await posteriorDriftCheck({ rows: fanRows }, { write: async (r) => { writes.push(r); return true } })
+    expect(rep.graduation_count).toBeGreaterThanOrEqual(1)
+    const fanGap = writes.find((w) => w.shape === "gap" && String(w.gap_id ?? "").startsWith("graduation:fanout:"))
+    expect(fanGap).toBeDefined()
+    expect(fanGap).toMatchObject({ walkable: true, repo: "horizon-vessel", category: "resolver_graduation", repeated_shape: "hz_item" })
+  })
 })

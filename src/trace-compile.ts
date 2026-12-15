@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { readRows, resolveRecords, writeRecord } from "./walk-rows"
+import { SHAPE_INPUTS } from "./shape-inputs"
 export type TraceRow = Record<string, unknown> & { shape: string; id: string; seq: number }
 export type CompiledTemplate = {
   sig: { in: string[]; out: string[]; where?: Array<Record<string, unknown> | null> }
@@ -9,11 +10,19 @@ const ROOT_GATES = new Set(["outcome", "world_changed", "gap", "request_acts"]),
 const STRIP_KEYS = new Set(["type", "writer", "role", "selection_ref", "input_refs", "vessel_id", "target_vessel_id"]), META_KEYS = new Set(["id", "t", "writer", "role", "shape", "selection_ref", "seq", "root", "pool_refs", "input_refs"])
 const hasScratchPath = (v: unknown): boolean => { const s = JSON.stringify(v); return s.includes("/walk-trees/") || s.includes("/tmp/") }
 const hasUnboundLiteral = (v: unknown): boolean => typeof v === "string" ? (v.length > 0 && !v.includes("{{")) : Array.isArray(v) ? v.some(hasUnboundLiteral) : typeof v === "object" && v !== null ? Object.values(v as Record<string, unknown>).some(hasUnboundLiteral) : false
-const ONE_OFF_SHAPES = new Set(["fs_edit", "fs_write", "code_replace_lines", "code_insert_after_line", "code_add_import", "git_commit", "shape_bind"])
 const EPHEMERAL_ID = /\b[0-9a-f]{32,64}\b|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
-const isOneOffLiteralStep = (shape: string, ptr: Record<string, unknown>): boolean => {
+const isMutatingShape = (shape: string, stepOut?: Record<string, unknown>, shapeMeta?: Record<string, Record<string, unknown>>): boolean =>
+  (shapeMeta?.[shape] ?? (SHAPE_INPUTS[shape] as Record<string, unknown> | undefined))?.["x-mutates"] === true
+  || stepOut?.shape === "boundShape"
+const isIntrospectionOrBindStep = (shape: string, stepOut?: Record<string, unknown>, outShapes: string[] = [], shapeMeta?: Record<string, Record<string, unknown>>): boolean =>
+  (shapeMeta?.[shape] ?? (SHAPE_INPUTS[shape] as Record<string, unknown> | undefined))?.["x-introspection"] === true
+  || stepOut?.shape === "boundShape"
+  || outShapes.length === 0
+  || stepOut?.queried_shape !== undefined
+  || Array.isArray(stepOut?.rows)
+const isOneOffLiteralStep = (shape: string, ptr: Record<string, unknown>, stepOut?: Record<string, unknown>, shapeMeta?: Record<string, Record<string, unknown>>): boolean => {
   if (shape === "activity_template" && typeof ptr.template_ref === "string" && ptr.template_ref !== "") return false
-  return hasScratchPath(ptr) || EPHEMERAL_ID.test(JSON.stringify(ptr).replace(/\{\{[\s\S]*?\}\}/g, "")) || (ONE_OFF_SHAPES.has(shape) && hasUnboundLiteral(ptr))
+  return hasScratchPath(ptr) || EPHEMERAL_ID.test(JSON.stringify(ptr).replace(/\{\{[\s\S]*?\}\}/g, "")) || (isMutatingShape(shape, stepOut, shapeMeta) && hasUnboundLiteral(ptr))
 }
 const isVerdictObj = (o: Record<string, unknown> | null | undefined): boolean => o !== undefined && o !== null && o.shape !== "outcome" && (o.r === 0 || o.r === 1) && (o.role === "described" || o.role === "person" || typeof o.tree === "string")
 const isVerdictRow = (r: TraceRow): boolean => isVerdictObj(r) || (r.shape === "outcome" && (r.role === "person" || r.role === "detector") && Number(r.r) === 0) || (r.shape === "hop" && r.phase === "ended" && isVerdictObj(r.output as Record<string, unknown> | undefined))
@@ -383,7 +392,7 @@ const extractEpisodeSegments = (
         else if (locked === undefined) seenSlots.set(sh, rid)
         return "{{ bound }}"
       })
-      const bad = isOneOffLiteralStep(cur.shape, bound)
+      const bad = isOneOffLiteralStep(cur.shape, bound, cur.out)
       return { bad, switched, nextSlots: seenSlots }
     }
     let chk = checkStep(seg, segSlotRowIds)
@@ -420,7 +429,7 @@ const extractEpisodeSegments = (
         for (const sh of childIn) if (sh !== "" && !BOOKKEEPING.has(sh) && ctxRows.some((c) => c.shape === sh)) sigIdx(sh)
       }
       const bound = g[i]!.shape === "activity_template" ? g[i]!.rawArgs : bindStepArgs(g[i]!, g.slice(0, i), ctxRows, (sh, f, rid) => `{{ sig.in[${sigIdx(sh, rid)}].${f} }}`)
-      if (isOneOffLiteralStep(g[i]!.shape, bound)) { bad = true; break }
+      if (isOneOffLiteralStep(g[i]!.shape, bound, g[i]!.out)) { bad = true; break }
       calls.push({ shape: g[i]!.shape, pointer: bound })
       for (const os of g[i]!.outShapes) if (!ROOT_GATES.has(os) && !sigOut.includes(os)) sigOut.push(os)
     }
@@ -449,8 +458,7 @@ const extractEpisodeSegments = (
       const allNonWalkInputs = [...slotRowIds.values()].every((rid) => rid === rootId || byId.get(rid)?.role === "described")
       const verdictGated = prevVerdict !== undefined && Number(prevVerdict.r) === 1
       if ((hasInputParam && (allNonWalkInputs || verdictGated)) || (allowUnboundSingle && slotRowIds.size === 0)) return { tpl: { sig: mkSig(), calls }, stepOuts, slotRows }
-      const NON_COMPILABLE_SINGLE = new Set(["record_read", "record_summary", "uiViewState", "human_surface:ui_view", "vesselRegistry", "vesselList", "vesselCapability", "shapeProducers", "shapeDescriptions", "shape_bind"])
-      if (detBoundWhere && !NON_COMPILABLE_SINGLE.has(calls[0]!.shape)) {
+      if (detBoundWhere && !isIntrospectionOrBindStep(calls[0]!.shape, g[0]!.out, g[0]!.outShapes)) {
         return { tpl: { sig: mkSig(), calls }, stepOuts, slotRows }
       }
     }

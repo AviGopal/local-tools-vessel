@@ -37,7 +37,7 @@ export const classesOf = (pool: Row[], ownRoots: Map<ClassKey, ReadonlySet<strin
       const root = typeof f.root === "string" && f.root !== "" ? f.root : "move:stall"
       if (ownRoots.get(key)?.has(root) === true) continue
       const k = out.get(key) ?? { key, tool: STALL, kind: STALL, status_band: band(f.status), signature: "", example: "",
-        failures: [], roots: [], first_seq: f.seq, last_seq: f.seq, infra: true }
+        failures: [], roots: [], first_seq: f.seq, last_seq: f.seq, infra: false }
       k.failures.push(f.id)
       if (!k.roots.includes(root)) k.roots.push(root)
       k.last_seq = f.seq
@@ -67,8 +67,9 @@ export const classesOf = (pool: Row[], ownRoots: Map<ClassKey, ReadonlySet<strin
     if (ownRoots.get(key)?.has(root) === true) continue
     const unserved = typeof f.unserved === "string" && f.unserved !== "" ? f.unserved : undefined, vessel = typeof sel?.vessel_id === "string" && sel.vessel_id !== "" ? sel.vessel_id : undefined
     const unserved200 = f.status === 200 && f.waits_for === undefined && unserved !== undefined
+    const isTransientWireStatus = (st: unknown): boolean => st === 0 || st === 408 || st === 429 || st === 502 || st === 503 || st === 504
     const k = out.get(key) ?? { key, tool, ...(named !== undefined ? { class: named } : {}), ...(vessel !== undefined ? { vessel_id: vessel } : {}), ...(unserved !== undefined ? { unserved } : {}), kind: s("kind"), refused: s("refused"), blames: s("blames"), waits_for: s("waits_for"), status_band: band(f.status),
-      signature, example, failures: [], roots: [], first_seq: f.seq, last_seq: f.seq, infra: blamesOf(f) === "callee" && !unserved200 }
+      signature, example, failures: [], roots: [], first_seq: f.seq, last_seq: f.seq, infra: blamesOf(f) === "callee" && !unserved200 && isTransientWireStatus(f.status) }
     if (k.vessel_id === undefined && vessel !== undefined) k.vessel_id = vessel
     if (k.unserved === undefined && unserved !== undefined) k.unserved = unserved
     k.failures.push(f.id); if (root !== "" && !k.roots.includes(root)) k.roots.push(root); k.last_seq = f.seq; k.example = example; out.set(key, k)

@@ -63,9 +63,22 @@ export const detect = async (): Promise<Report> => {
   const fromIds = [...new Set(pool.filter((r) => r.shape === "selection" && typeof r.from === "string").map((r) => String(r.from)))];
   const asked = fromIds.length === 0 ? [] : await read({ ids: fromIds });
   if (!Array.isArray(asked)) return asked;
-  const [gaps, cwRows, capObs, shapeServed, schemaRows] = await Promise.all([read({ shape: "gap" }), read({ shape: "change_wanted" }), read({ shape: "capabilityObservation" }), read({ shape: "shape_served" }), read({ shape: "shape_schema" })]);
+  const [gaps, cwRows, capObs, shapeServed, schemaRows, repoRows] = await Promise.all([read({ shape: "gap" }), read({ shape: "change_wanted" }), read({ shape: "capabilityObservation" }), read({ shape: "shape_served" }), read({ shape: "shape_schema" }), read({ shape: "repository" })]);
   if (!Array.isArray(gaps)) return gaps;
   if (!Array.isArray(cwRows)) return cwRows;
+  const repoByVessel = new Map<string, string>();
+  const ownerRepos = new Set<string>();
+  for (const r of (Array.isArray(repoRows) ? repoRows : []).filter((x) => x.role === "owner" && x.retired !== true && typeof x.repo === "string" && x.repo !== "").sort((a, b) => a.seq - b.seq)) {
+    const repoName = String(r.repo);
+    ownerRepos.add(repoName);
+    repoByVessel.set(repoName, repoName);
+    if (Array.isArray(r.units)) {
+      for (const u of r.units) {
+        const clean = String(u).replace(/\.service$/, "").replace(/^substrate-/, "");
+        if (clean) repoByVessel.set(clean, repoName);
+      }
+    }
+  }
   const servedRows = [...(Array.isArray(capObs) ? capObs : []), ...(Array.isArray(shapeServed) ? shapeServed : [])];
   const SYNTH_BENCH_RE = /^(?:wh|z)_[0-9a-f]{8}_/;
   const latestSchemas = new Map<string, Row>();
@@ -119,7 +132,11 @@ export const detect = async (): Promise<Report> => {
     if (prev !== undefined && prev.status !== "open" && k.last_seq <= prev.seq && !(k.unserved !== undefined && !k.infra && (activeRepair(gap_id) || k.roots.some((r) => openRootIds.has(r))))) { out.push({ ...filed, action: "unchanged" }); continue; }
     if (!due && (prev === undefined || prev.status !== "open")) { out.push(filed); continue; }
     const reopened = Number(prev?.reopened ?? 0) + (prev !== undefined && prev.status !== "open" ? 1 : 0);
-    const row = { gap_id, status: "open", category: "walk_failure", walkable: !k.infra, tool: k.tool, ...(k.class !== undefined ? { class: k.class } : {}), ...(k.vessel_id !== undefined ? { vessel_id: k.vessel_id } : {}), ...(k.unserved !== undefined ? { unserved: k.unserved } : {}), kind: k.kind, refused: k.refused,
+    const resolvedRepo = !k.infra
+      ? (k.tool === STALL ? (ownerRepos.size === 0 || ownerRepos.has("walk-vessel") ? "walk-vessel" : undefined)
+        : (k.vessel_id ? repoByVessel.get(k.vessel_id.split("@")[0]!) : undefined))
+      : undefined;
+    const row = { gap_id, status: "open", category: "walk_failure", walkable: !k.infra, ...(resolvedRepo ? { repo: resolvedRepo } : {}), tool: k.tool, ...(k.class !== undefined ? { class: k.class } : {}), ...(k.vessel_id !== undefined ? { vessel_id: k.vessel_id } : {}), ...(k.unserved !== undefined ? { unserved: k.unserved } : {}), kind: k.kind, refused: k.refused,
       blames: k.blames, waits_for: k.waits_for, status_band: k.status_band, signature: k.signature.slice(0, 500), example: k.example,
       count: k.failures.length, root_count: k.roots.length, roots: k.roots.slice(-EVIDENCE), evidence: k.failures.slice(-EVIDENCE),
       first_seq: k.first_seq, last_seq: k.last_seq, reopened, window_rows: rule.window_rows, head: at }

@@ -132,8 +132,8 @@ describe("walk_failure_detect", () => {
     const stall = (root: string) => rows.push({ id: `st${++head}`, seq: head, shape: "failure", role: "walk", kind: "stall", root, selections: 60, since_seq: head - 1, input_refs: [root] });
     for (const root of ["82ac", "5449", "010a"]) stall(root);
     const r = await report();
-    expect(r.classes[0]).toMatchObject({ action: "opened", tool: "stall", walkable: false, roots: 3 });
-    expect(gapRows()[0]).toMatchObject({ tool: "stall", status: "open", walkable: false });
+    expect(r.classes[0]).toMatchObject({ action: "opened", tool: "stall", walkable: true, roots: 3 });
+    expect(gapRows()[0]).toMatchObject({ tool: "stall", status: "open", walkable: true });
     filler(1100); // no root said stalled since: quiet alone closes it (there is no tool to call)
     expect((await report()).classes[0].action).toBe("closed");
   });

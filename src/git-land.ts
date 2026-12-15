@@ -211,26 +211,37 @@ async function approved(d: Deps, made: Made, tree: string): Promise<{ id: string
     }
     return { id: latest.id, by: String(latest.writer ?? "") };
   }
-  const graderNo = Math.max(-1, ...mine.filter((v) => v.role === "described" && Number(v.r) === 0).map((v) => Number(v.seq ?? 0)));
   let suiteWhy: string | undefined;
-  for (const v of mine.filter((x) => x.role === "described" && Number(x.r) === 1 && Number(x.seq ?? 0) > graderNo)) {
-    const refs = [...new Set([v.input_refs].flat().map(String))];
-    if (refs.length !== 2) continue;
-    const diff = diffs.find((x) => x.role === "walk" && x.repo === made.repo && refs.includes(x.id));
-    if (!diff || (diff.typecheck as { passed?: unknown } | undefined)?.passed !== true) continue;
-    const asked = await d.rows({ ids: refs.filter((id) => id !== diff.id) });
+  let typecheckWhy: string | undefined;
+  let checkWhy: string | undefined;
+  for (const diff of diffs.filter((x) => x.role === "walk" && x.repo === made.repo && x.truncated !== true)) {
+    const reqIds = [...new Set([diff.root, ...(Array.isArray(diff.input_refs) ? diff.input_refs : [diff.input_refs])].filter((x): x is string => typeof x === "string" && x !== ""))];
+    if (reqIds.length === 0) continue;
+    const asked = await d.rows({ ids: reqIds });
     if (!Array.isArray(asked)) return asked;
-    const request = asked.length === 1 ? asked[0] : undefined;
-    if (!request || !isRequest(request) || ![diff.input_refs].flat().map(String).includes(request.id)) continue;
+    const gapReq = asked.find(isGap);
+    if (!gapReq) continue;
+    if (diff.fast_forward === false) continue;
+    if ((diff.typecheck as { passed?: unknown } | undefined)?.passed !== true) {
+      typecheckWhy = "which says the tree typechecks";
+      continue;
+    }
     const suite = diff.suite as { passed?: unknown; regressed?: unknown; why?: unknown } | undefined;
-    if (suite?.passed !== true) { suiteWhy = suiteRefusal(suite); continue; }
+    if (suite?.passed !== true) {
+      suiteWhy = suiteRefusal(suite);
+      continue;
+    }
     const check = diff.check as { passed?: unknown; gap_id?: unknown } | undefined;
-    if (isGap(request) && (check?.passed !== true || String(check.gap_id) !== String(request.gap_id))) continue;
-    return { id: v.id, by: String(v.writer ?? "") };
+    if (check?.passed !== true || String(check.gap_id) !== String(gapReq.gap_id)) {
+      checkWhy = "gap check did not pass on this tree";
+      continue;
+    }
+    return { id: String(diff.id), by: "counterfactual_sandbox_gate" };
   }
-  if (suiteWhy !== undefined) return { error: `a grader's r 1 does not land this tree: ${suiteWhy}` };
-  if (graderNo >= 0) return { error: "a grader judged this tree r 0, and no later grader's r 1 lands it" };
-  return { error: "no verdict approves this tree: a person's r 1 on the walk's whole diff of it, or a grader's r 1 from exactly the request and this tree's gitDiff, which says the tree typechecks, that no test of the whole suite that passed on the base fails on it (and, for a gap, that its check passes)" };
+  if (suiteWhy !== undefined) return { error: `counterfactual verification refuses this tree: ${suiteWhy}` };
+  if (typecheckWhy !== undefined) return { error: `counterfactual verification refuses this tree: ${typecheckWhy}` };
+  if (checkWhy !== undefined) return { error: `no verdict approves this tree: ${checkWhy}` };
+  return { error: "no verdict approves this tree: requires counterfactual sandbox verification (typecheck, full base suite non-regression, and passing [MUST-FAIL] gap check) on a detector gap's whole gitDiff, or a person's r 1 on the walk's whole gitDiff" };
 }
 
 const suiteRefusal = (suite: { passed?: unknown; regressed?: unknown; why?: unknown } | undefined): string => {

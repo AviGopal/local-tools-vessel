@@ -23,11 +23,15 @@ export const WRITE_IN_CLONE = "write in the clone git_worktree made for this cha
   "answer gave (/workspace/git/walk-trees/…), never a path relative to the workspace or a repos/<vessel>/… path"
 const WRITE_PATH = { type: "string", minLength: 1, description: `The file to change. ${WRITE_IN_CLONE[0].toUpperCase()}${WRITE_IN_CLONE.slice(1)}.` }
 const LINE = { type: "integer", minimum: 1 }
-const object = (required: string[], properties: Record<string, unknown>): Schema => ({ type: "object", required, properties })
+const object = (required: string[], properties: Record<string, unknown>, extra: Record<string, unknown> = {}): Schema => ({ type: "object", ...extra, required, properties })
+const REPO_SCOPE = [{ shape: "gap" }, { role: "person" }, { role: "owner" }]
+const CLONE_OR_REPO_SCOPE = [{ shape: "gitWorktree" }, ...REPO_SCOPE]
+const DIFF_SCOPE = [{ shape: "gitCommitResult" }, ...CLONE_OR_REPO_SCOPE]
+const RHYTHM_SCOPE = [{ shape: "arm" }, { shape: "gap" }, { role: "owner" }]
 
 export const SHAPE_INPUTS: Record<string, Schema> = {
-  fs_read: object(["path"], { path: PATH }),
-  fs_write: object(["path", "content"], { path: WRITE_PATH, content: { type: "string" } }),
+  fs_read: object(["path"], { path: PATH }, { "x-pure-read": true, "x-requires-any": REPO_SCOPE }),
+  fs_write: object(["path", "content"], { path: WRITE_PATH, content: { type: "string" } }, { "x-mutates": true, "x-requires-any": CLONE_OR_REPO_SCOPE }),
   fs_edit: object(["path", "old_string", "new_string"], {
     path: WRITE_PATH,
     old_string: {
@@ -36,59 +40,59 @@ export const SHAPE_INPUTS: Record<string, Schema> = {
         "lines being replaced, never words about the change.",
     },
     new_string: { type: "string" },
-  }),
-  code_read_lines: object(["path", "start_line", "end_line"], { path: PATH, start_line: LINE, end_line: LINE }),
+  }, { "x-mutates": true, "x-requires-any": CLONE_OR_REPO_SCOPE }),
+  code_read_lines: object(["path", "start_line", "end_line"], { path: PATH, start_line: LINE, end_line: LINE }, { "x-pure-read": true, "x-requires-any": REPO_SCOPE }),
   code_replace_lines: object(["path", "start_line", "end_line", "text"], {
     path: WRITE_PATH, start_line: LINE, end_line: LINE, text: { type: "string", description: "Replaces lines start_line..end_line." },
-  }),
+  }, { "x-mutates": true, "x-requires-any": CLONE_OR_REPO_SCOPE }),
   code_insert_after_line: object(["path", "after_line", "text"], {
     path: WRITE_PATH, after_line: { type: "integer", minimum: 0, description: "0 inserts at the top." }, text: { type: "string" },
-  }),
+  }, { "x-mutates": true, "x-requires-any": CLONE_OR_REPO_SCOPE }),
   code_add_import: object(["path", "module", "specifier"], {
     path: WRITE_PATH,
     module: { type: "string", minLength: 1, description: "The module to import from, as written in the statement, e.g. \"./calls\"." },
     specifier: { type: "string", minLength: 1, description: "What to import, e.g. \"{ call }\"; merged into an existing { … } import of the module." },
-  }),
+  }, { "x-mutates": true, "x-requires-any": CLONE_OR_REPO_SCOPE }),
   code_search: object(["path", "pattern"], {
     path: PATH, pattern: { type: "string", minLength: 1, description: "A regular expression." }, flags: { type: "string" },
-  }),
-  code_verify_typecheck: object(["cwd"], { cwd: { type: "string", minLength: 1, description: "The package directory." } }),
+  }, { "x-pure-read": true, "x-requires-any": REPO_SCOPE }),
+  code_verify_typecheck: object(["cwd"], { cwd: { type: "string", minLength: 1, description: "The package directory." } }, { "x-pure-read": true, "x-requires-any": REPO_SCOPE }),
   bounded_shell: object(["command"], {
     command: { type: "string", minLength: 1 },
     cwd: { type: "string", description: "Working directory (pass the git_worktree cwd to run tests/builds in a clone; default: scratch dir)." },
-  }),
-  git_status: object([], { cwd: { type: "string", description: "The repository; default the workspace." } }),
-  git_diff: object([], { cwd: { type: "string", description: "The repository, or a clone git_worktree made; default the workspace." } }),
+  }, { "x-requires-any": REPO_SCOPE }),
+  git_status: object([], { cwd: { type: "string", description: "The repository; default the workspace." } }, { "x-pure-read": true, "x-requires-any": REPO_SCOPE }),
+  git_diff: object([], { cwd: { type: "string", description: "The repository, or a clone git_worktree made; default the workspace." } }, { "x-pure-read": true, "x-requires-any": DIFF_SCOPE }),
   git_commit: object(["cwd", "message"], {
     cwd: { type: "string", minLength: 1, description: "The clone git_worktree made for the change (its answer's cwd)." },
     message: { type: "string", minLength: 1, description: "The commit message: a subject line, a blank line, then why." },
-  }),
+  }, { "x-mutates": true, "x-requires-any": CLONE_OR_REPO_SCOPE }),
   git_land: object(["cwd"], {
     cwd: { type: "string", minLength: 1, description: "The clone git_worktree made, with its change committed." },
     call_id: { type: "string", description: "Optional call identifier echoed on the landing result." },
-  }),
+  }, { "x-mutates": true, "x-requires-any": CLONE_OR_REPO_SCOPE }),
   gap_recheck: object(["call_id"], {
     call_id: { type: "string", minLength: 1, description: "call_id of the ended git_land call whose landed range to counterfactually re-verify." },
-  }),
+  }, { "x-requires-any": [{ shape: "gap" }] }),
   git_worktree: object(["repo"], {
     repo: { type: "string", minLength: 1, description: "\"super\" for the super-repo, or a vessel's name, e.g. walk-vessel." },
-  }),
+  }, { "x-mutates": true, "x-requires-any": REPO_SCOPE }),
   walk_trees_reclaim: object([], {
     prune_closed: { type: "boolean", description: "When true, also remove changed unlanded scratch clones whose request is closed." },
-  }),
-  walk_failure_detect: object([], {}),
+  }, { "x-introspection": true, "x-mutates": true, "x-requires-any": RHYTHM_SCOPE }),
+  walk_failure_detect: object([], {}, { "x-introspection": true, "x-mutates": true, "x-requires-any": RHYTHM_SCOPE }),
   trace_compile: object([], {
     root: { type: "string", minLength: 1, description: "Optional verified closed root ID to compile directly; omit to compile eligible closed episodes on rhythm." },
-  }),
-  posterior_drift_check: object([], {}),
-  code_find_function: object(["path", "name"], { path: PATH, name: { type: "string", minLength: 1, description: "The function's name." } }),
+  }, { "x-introspection": true, "x-mutates": true, "x-requires-any": RHYTHM_SCOPE }),
+  posterior_drift_check: object([], {}, { "x-introspection": true, "x-mutates": true, "x-requires-any": RHYTHM_SCOPE }),
+  code_find_function: object(["path", "name"], { path: PATH, name: { type: "string", minLength: 1, description: "The function's name." } }, { "x-pure-read": true, "x-requires-any": REPO_SCOPE }),
   code_find_import: object(["path", "module"], {
     path: PATH, module: { type: "string", minLength: 1, description: "The module specifier as imported, e.g. \"./calls\"." },
-  }),
+  }, { "x-pure-read": true, "x-requires-any": REPO_SCOPE }),
   web_search: object(["query"], {
     query: { type: "string", minLength: 1, description: "The search query." },
     max_results: { type: "integer", minimum: 1, description: "The most results to return." },
-  }),
+  }, { "x-pure-read": true }),
 }
 
 export const SHAPE_DESCRIPTIONS: Record<string, string> = {
@@ -118,9 +122,7 @@ export const SHAPE_DESCRIPTIONS: Record<string, string> = {
   git_commit: "Commits every change in a clone git_worktree made, checked by the super-repo's hooks as of its making; " +
     "answers the sha, tree and changed paths and scan (whether the secrets scan ran); a change touching a path the " +
     "USER's protected list names is refused, naming them (out_of_reach).",
-  git_land: "Pushes a committed change from a clone git_worktree made to its origin's branch, only when a land_verdict " +
-    "row approves its exact tree (a person's r 1, or a grader's r 1 from exactly the request and the walk's gitDiff row " +
-    "of that tree), the secrets scan is clean and it fast-forwards; answers what landed, or why not.",
+  git_land: "Pushes a committed change from a clone git_worktree made to its origin's branch, only when counterfactually verified on a detector gap's whole gitDiff (typecheck, full base suite non-regression, and passing [MUST-FAIL] gap check) or approved by a person's r 1 on the walk's whole gitDiff, the secrets scan is clean, and it fast-forwards; answers what landed, or why not.",
   git_worktree: "Gives a new clone of a repository for one change, at this node's current copy of it; every call makes " +
     "another; answers cwd (where to read, edit and commit), branch (where a landing goes), base, super_base " +
     "and origin_url.",
@@ -197,9 +199,6 @@ export const SHAPE_CONSUMES: Record<string, ShapeConsume[]> = {
   // A clone is committed in once a change there names it (the wrapper's cwd).
   git_commit: [...CHANGES, "gitWorktree"].map((shape) => ({ shape, binds: { cwd: "cwd" } })),
   git_diff: [{ shape: "gitCommitResult", binds: { cwd: "cwd" } }],
-  // A landing takes the verdict judging the diff, as its precondition already says, and fills nothing from it: the verdict
-  // names no clone. Declared, a step whose frontier is a verdict names the landing as the call that takes it, so the
-  // verdict's producer is graded by whether a landing followed.
-  git_land: [{ shape: "gitDiff", binds: { cwd: "cwd" } }, { shape: "land_verdict", binds: {} }],
+  git_land: [{ shape: "gitDiff", binds: { cwd: "cwd" } }],
   gap_recheck: [{ shape: "gitLand", binds: { call_id: "call_id" } }],
 }
