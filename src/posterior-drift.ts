@@ -94,7 +94,7 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
   if (rows === undefined) {
     const headRes = await resolveRecords({ head: true }); if ("error" in headRes) return { shape: "posteriorDriftReport", error: headRes.error }
     head = Number(unwrap(headRes.body).at_seq ?? 0); const from4k = Math.max(0, head - 4000)
-    const bs = await Promise.all([readRows({ shape: "selection", after_seq: from4k }), readRows({ shape: "failure", after_seq: from4k }), readRows({ shape: GAP_SHAPE, stored: true }), readRows({ shape: "gapObservation", after_seq: from4k }), readRows({ shape: "hop", where: { phase: "ended" }, after_seq: from4k }), readRows({ shape: "activity_template" }), readRows({ shape: "rhythm" }), readRows({ shape: "walkTreesReclaim", after_seq: from4k }), readRows({ shape: "shape_schema" }), readRows({ shape: "outcome", after_seq: from4k }), readRows({ shape: "hop", where: { phase: "started" }, after_seq: from4k }), readRows({ where: { role: "person" }, after_seq: from4k }), readRows({ where: { role: "described" }, after_seq: from4k }), readRows({ where: { role: "walk" }, after_seq: from4k }), readRows({ shape: "repository" }), readRows({ shape: "infra_window", after_seq: from4k }), readRows({ shape: "world_changed", after_seq: from4k })])
+    const bs = await Promise.all([readRows({ shape: "selection", after_seq: from4k }), readRows({ shape: "failure", after_seq: from4k }), readRows({ shape: GAP_SHAPE, stored: true }), readRows({ shape: "gapObservation", after_seq: from4k }), readRows({ shape: "hop", where: { phase: "ended" }, after_seq: from4k }), readRows({ shape: "activity_template" }), readRows({ shape: "rhythm" }), readRows({ shape: "walkTreesReclaim", after_seq: from4k }), readRows({ shape: "shape_schema" }), readRows({ shape: "outcome", after_seq: from4k }), readRows({ shape: "hop", where: { phase: "started" }, after_seq: from4k }), readRows({ where: { role: "person" }, after_seq: from4k }), readRows({ where: { role: "described" }, after_seq: from4k }), readRows({ where: { role: "walk" }, after_seq: from4k }), readRows({ shape: "repository" }), readRows({ shape: "infra_window", after_seq: from4k }), readRows({ shape: "world_changed", after_seq: from4k }), readRows({ shape: "boundShape" })])
     for (const b of bs) if (!Array.isArray(b)) return { shape: "posteriorDriftReport", error: b.error }
     rows = [...(bs[0] as Row[]), ...(bs[1] as Row[])]; gapRows = bs[2] as Row[]; obsRows = [...(bs[3] as Row[]), ...(bs[4] as Row[]), ...(bs[7] as Row[])]; tplRows = bs[5] as Row[]; rhythmRows = bs[6] as Row[]; schemaRows = bs[8] as Row[]
     const pm = new Map<string, Row>(); for (const b of bs) for (const r of b as Row[]) pm.set(r.id, r)
@@ -157,6 +157,92 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
     }
     return true
   }
+  const failedSels = new Set(rows.filter(debitedFailure).map((r) => String(r.selection_ref)))
+  const boundShapeNames = new Set(fullPool.filter((r) => r.shape === "boundShape" && typeof r.shape_name === "string").map((r) => String(r.shape_name)))
+  const latestInfraSeqByRepo = new Map<string, number>()
+  const infraSeqsByRepo = new Map<string, number[]>()
+  for (const r of [...fullPool].filter((x) => x.shape === "infra_window" && x.role === "owner" && x.retired !== true && x.retracted !== true).sort((a, b) => a.seq - b.seq)) {
+    const repos = [...new Set([
+      ...[r.installed ?? []].flat().map((x) => (typeof x === "object" && x !== null ? String((x as { repo?: unknown }).repo ?? "") : "")),
+      ...[r.repos ?? []].flat().map(String),
+    ].filter(Boolean))]
+    for (const rp of repos) {
+      if (r.seq > (latestInfraSeqByRepo.get(rp) ?? 0)) latestInfraSeqByRepo.set(rp, r.seq)
+      const seqs = infraSeqsByRepo.get(rp); if (seqs) seqs.push(r.seq); else infraSeqsByRepo.set(rp, [r.seq])
+    }
+  }
+  const poolById = new Map(fullPool.map((r) => [r.id, r]))
+  const walkOutBySel = new Map<string, Row[]>()
+  const endedHopBySel = new Map<string, Row[]>()
+  const selsByRootId = new Map<string, Row[]>()
+  for (const r of fullPool) {
+    if (r.shape === "selection" && r.role === "walk" && typeof r.root === "string") {
+      const list = selsByRootId.get(r.root); if (list) list.push(r); else selsByRootId.set(r.root, [r])
+    }
+    if (typeof r.selection_ref === "string") {
+      if (r.shape === "hop" && r.phase === "ended") {
+        const list = endedHopBySel.get(r.selection_ref); if (list) list.push(r); else endedHopBySel.set(r.selection_ref, [r])
+      } else if (r.role === "walk" && r.shape !== "hop" && r.shape !== "selection" && r.shape !== "failure") {
+        const list = walkOutBySel.get(r.selection_ref); if (list) list.push(r); else walkOutBySel.set(r.selection_ref, [r])
+      }
+    }
+  }
+  const settledOutcomes = fullPool
+    .filter((o) => o.shape === "outcome" && (o.role === "person" || o.role === "detector") && (o.r === 0 || o.r === 1) && o.why !== "superseded_novelty_ask")
+    .sort((a, b) => a.seq - b.seq)
+  const isPostDeployUnusedGraduation = (gid: string, prevG: Row | undefined): boolean => {
+    if (!prevG || prevG.status === "open" || prevG.closed_reason !== "counterfactual_gap_recheck_passed") return false
+    const repoName = String(prevG.repo ?? "horizon-vessel")
+    const openEp = latestOpen.get(gid)
+    let landSeq: number | undefined
+    if (openEp) {
+      for (const s of fullPool) {
+        if (s.shape !== "selection" || s.role !== "walk") continue
+        if (String(s.root) !== openEp.id && ![s.pool_refs, s.input_refs].flat().map(String).includes(openEp.id)) continue
+        for (const h of endedHopBySel.get(s.id) ?? []) {
+          const out = h.output as Record<string, unknown> | undefined
+          if (out?.shape === "gitLand" && out.pushed === true && String(out.repo ?? "") === repoName && h.seq <= prevG.seq) {
+            landSeq = Math.max(landSeq ?? -1, h.seq)
+          }
+        }
+      }
+    }
+    const cutoffSeq = landSeq ?? Math.min(passObs.get(gid) ?? Infinity, Number(prevG.seq ?? 0))
+    const installSeq = (infraSeqsByRepo.get(repoName) ?? []).find((sq) => sq > cutoffSeq)
+    if (installSeq === undefined) return false
+    const fanoutSlug = gid.startsWith("graduation:fanout:") ? (gid.slice("graduation:fanout:".length).split(":")[0] ?? "") : ""
+    const tplWhere = typeof prevG.template_ref === "string" ? (tplById.get(prevG.template_ref)?.sig as { where?: unknown } | undefined)?.where : undefined
+    const expectedBound = Array.isArray(tplWhere)
+      ? tplWhere.map((w) => (typeof w === "object" && w !== null && typeof (w as { bound_shape?: unknown }).bound_shape === "string" ? String((w as { bound_shape: string }).bound_shape) : "")).find(Boolean)
+      : undefined
+    const postEps: Array<{ rootId: string; r: 0 | 1 }> = []
+    for (const o of settledOutcomes) {
+      if (o.seq <= installSeq) continue
+      const rootId = typeof o.root === "string" && o.root !== ""
+        ? o.root
+        : [o.input_refs ?? []].flat().map(String).find((id) => { const ref = poolById.get(id); return ref !== undefined && ref.shape === "world_changed" })
+      if (!rootId) continue
+      const rootRow = poolById.get(rootId)
+      if (!rootRow || rootRow.shape !== "world_changed") continue
+      if (fanoutSlug) {
+        const bs = typeof rootRow.bound_shape === "string" && rootRow.bound_shape !== "" ? rootRow.bound_shape : ""
+        const slug = (bs || rootRow.shape).replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 32)
+        if (slug !== fanoutSlug) continue
+      } else if (expectedBound && String(rootRow.bound_shape ?? "") !== expectedBound) {
+        continue
+      }
+      postEps.push({ rootId, r: o.r as 0 | 1 })
+    }
+    if (postEps.length < 3) return false
+    const NON_GRADUATED_HORIZON_SHAPES = new Set(["target_inspect", "target_probe", "shape_bind", "target_watch"])
+    const usedGrad = postEps.some((ep) => ep.r === 1 && (selsByRootId.get(ep.rootId) ?? []).some((s) => {
+      if (failedSels.has(s.id) || !String(s.a ?? "").startsWith("call/")) return false
+      if ((endedHopBySel.get(s.id) ?? []).length === 0 && (walkOutBySel.get(s.id) ?? []).length === 0) return false
+      const sh = String(s.a).slice(5).split("@")[0] ?? ""
+      return sh !== "" && !RESERVED_OPEN_TARGETS.has(sh) && !NON_GRADUATED_HORIZON_SHAPES.has(sh) && !boundShapeNames.has(sh)
+    }))
+    return !usedGrad
+  }
   const gradFindings: Array<Record<string, unknown>> = [], superposedFindings: Array<Record<string, unknown>> = [], decayedTpls: Row[] = []
   const earnedTpls = tplRows.filter((t) => (t.role === "walk" || t.role === "described") && t.retired !== true && !scheduledTpls.has(t.id))
   const statsByTpl = new Map<string, { n?: number; alpha?: number; beta?: number; from?: string }>()
@@ -183,8 +269,9 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
       }
       if (!isGraduatableTpl(tpl)) return
       const gid = `graduation:${tpl.id.slice(0, 16)}`, prevG = latestGap.get(gid)
-      if (n >= 4 && a / (a + b) >= 0.80 && prevG?.closed_reason !== "counterfactual_gap_recheck_passed" && (passObs.get(gid) ?? -1) <= Number(prevG?.seq ?? -1)) {
-        gradFindings.push({ shape: GAP_SHAPE, gap_id: gid, status: "open", walkable: true, repo: "horizon-vessel", category: "resolver_graduation", severity: "low", template_ref: tpl.id, summary: `Compiled activity_template ${tpl.id} reached n=${n.toFixed(0)} and mean=${(a / (a + b)).toFixed(2)} (>= 0.80); graduate into a deterministic resolver.` })
+      const falsified = isPostDeployUnusedGraduation(gid, prevG)
+      if (n >= 4 && a / (a + b) >= 0.80 && ((prevG?.closed_reason !== "counterfactual_gap_recheck_passed" && (passObs.get(gid) ?? -1) <= Number(prevG?.seq ?? -1)) || falsified)) {
+        gradFindings.push({ shape: GAP_SHAPE, gap_id: gid, status: "open", walkable: true, repo: "horizon-vessel", category: "resolver_graduation", severity: "low", template_ref: tpl.id, ...(falsified ? { post_deploy_falsified: true, reopened: Number(prevG?.reopened ?? 0) + 1 } : {}), summary: `Compiled activity_template ${tpl.id} reached n=${n.toFixed(0)} and mean=${(a / (a + b)).toFixed(2)} (>= 0.80); graduate into a deterministic resolver.` })
       }
     })
     activeDescSchemas.forEach((sch, j) => {
@@ -476,7 +563,6 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
   }
   const reclaimSels = new Set(obsRows.filter((r) => hopHas(r, "walkTreesReclaim")).map((r) => String(r.selection_ref)))
   const opVerified = new Set(obsRows.filter((r) => r.shape === "gapObservation" && r.role === "detector" && r.operational_verified === true && r.after === "passed").map((r) => `${String(r.gap_id)}|${String([r.input_refs].flat()[0] ?? "")}`))
-  const failedSels = new Set(rows.filter(debitedFailure).map((r) => String(r.selection_ref)))
   const stalledRoots = new Set(rows.filter((r) => r.shape === "failure" && r.ends === "stall" && typeof r.root === "string").map((r) => String(r.root)))
 
   // Provider utility evolution: detect sole/best shape providers whose 200 OK outputs repeatedly settle at r=0,
@@ -487,38 +573,8 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
     const vid = typeof r.vessel_id === "string" && r.vessel_id !== "" ? r.vessel_id : repo
     if (repo !== "" && vid !== "") repoByVessel.set(vid, repo)
   }
-  const latestInfraSeqByRepo = new Map<string, number>()
-  for (const r of fullPool) {
-    if (r.shape !== "infra_window" || r.role !== "owner" || r.retired === true || r.retracted === true) continue
-    const repos = [
-      ...[r.installed ?? []].flat().map((x) => (typeof x === "object" && x !== null ? String((x as { repo?: unknown }).repo ?? "") : "")),
-      ...[r.repos ?? []].flat().map(String),
-    ].filter(Boolean)
-    for (const rp of repos) {
-      if (r.seq > (latestInfraSeqByRepo.get(rp) ?? 0)) latestInfraSeqByRepo.set(rp, r.seq)
-    }
-  }
-  const poolById = new Map(fullPool.map((r) => [r.id, r]))
-  const walkOutBySel = new Map<string, Row[]>()
-  const endedHopBySel = new Map<string, Row[]>()
-  const selsByRootId = new Map<string, Row[]>()
-  for (const r of fullPool) {
-    if (r.shape === "selection" && r.role === "walk" && typeof r.root === "string") {
-      const list = selsByRootId.get(r.root); if (list) list.push(r); else selsByRootId.set(r.root, [r])
-    }
-    if (typeof r.selection_ref === "string") {
-      if (r.shape === "hop" && r.phase === "ended") {
-        const list = endedHopBySel.get(r.selection_ref); if (list) list.push(r); else endedHopBySel.set(r.selection_ref, [r])
-      } else if (r.role === "walk" && r.shape !== "hop" && r.shape !== "selection" && r.shape !== "failure") {
-        const list = walkOutBySel.get(r.selection_ref); if (list) list.push(r); else walkOutBySel.set(r.selection_ref, [r])
-      }
-    }
-  }
   type ProviderEp = { rootId: string; outSeq: number; outId: string; selId: string; r: 0 | 1 }
   const epsByShapeProvider = new Map<string, Map<string, ProviderEp[]>>()
-  const settledOutcomes = fullPool
-    .filter((o) => o.shape === "outcome" && (o.role === "person" || o.role === "detector") && (o.r === 0 || o.r === 1) && o.why !== "superseded_novelty_ask")
-    .sort((a, b) => a.seq - b.seq)
   for (const o of settledOutcomes) {
     const rootId = typeof o.root === "string" && o.root !== ""
       ? o.root
@@ -641,7 +697,8 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
     if (rec.roots.length < 2) continue
     const gid = `graduation:fanout:${rec.groupSlug}:${rec.shape}`.slice(0, 80)
     const prevG = latestGap.get(gid)
-    if (prevG?.closed_reason === "counterfactual_gap_recheck_passed" || (passObs.get(gid) ?? -1) > Number(prevG?.seq ?? -1)) continue
+    const falsified = isPostDeployUnusedGraduation(gid, prevG)
+    if (!falsified && (prevG?.closed_reason === "counterfactual_gap_recheck_passed" || (passObs.get(gid) ?? -1) > Number(prevG?.seq ?? -1))) continue
     gradFindings.push({
       shape: GAP_SHAPE,
       gap_id: gid,
@@ -651,6 +708,7 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
       category: "resolver_graduation",
       severity: "medium",
       repeated_shape: rec.shape,
+      ...(falsified ? { post_deploy_falsified: true, reopened: Number(prevG?.reopened ?? 0) + 1 } : {}),
       evidence_episodes: rec.roots.slice(-3),
       input_refs: rec.roots.slice(-3),
       summary: `Credited episodes on ${rec.groupLabel} repeatedly invoke ${rec.shape} (up to ${rec.maxCount}x per episode across ${rec.roots.length} episodes); synthesize a typed graduated resolver in horizon-vessel/src/graduated/ verified against the recorded WAL episodes.`,
@@ -723,9 +781,17 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
         if (await writeFn({ ...stripMeta(g), walkable: false }, WRITER, "detector")) written++
         continue
       }
+      if (g.category === "resolver_graduation" && (passObs.get(gid) ?? -1) <= Number(g.seq ?? 0)) {
+        const gradRepo = String(g.repo ?? "horizon-vessel")
+        if ((latestInfraSeqByRepo.get(gradRepo) ?? 0) > Number(g.seq ?? 0) && (stalledRoots.has(g.id) || head - Number(g.seq ?? 0) >= 600)) {
+          const cr = { ...stripMeta(g), status: "closed", closed_reason: "operational_episode_reset" }
+          if (await writeFn(cr, WRITER, "detector")) { written++; closed++; latestGap.set(gid, cr as unknown as Row) }
+          continue
+        }
+      }
       const gradTpl = gid.startsWith("graduation:") && typeof g.template_ref === "string" ? tplById.get(g.template_ref) : undefined
       const row = g.category === "self_check" ? { shape: GAP_SHAPE, gap_id: g.gap_id, status: "closed", walkable: false, category: "self_check", closed_reason: "retired_self_check_detector" }
-        : (passObs.get(gid) ?? -1) > Number(g.seq ?? 0) ? { ...stripMeta(g), status: "closed", closed_reason: "counterfactual_gap_recheck_passed" }
+        : g.category !== "walk_failure" && (passObs.get(gid) ?? -1) > Number(g.seq ?? 0) ? { ...stripMeta(g), status: "closed", closed_reason: "counterfactual_gap_recheck_passed" }
         : g.category === "code_soundness" ? { ...stripMeta(g), status: "closed", walkable: false, closed_reason: "retired_soundness_detector" }
         : gid.startsWith("graduation:") && typeof g.template_ref === "string" && (!gradTpl || !isGraduatableTpl(gradTpl)) ? { ...stripMeta(g), status: "closed", walkable: false, closed_reason: "unserved_or_retired_template" }
         : g.category === "failing_test" && typeof g.summary === "string" && g.summary.startsWith("Not checkable here:") ? { ...stripMeta(g), status: "closed", walkable: false, closed_reason: "check_not_runnable" }

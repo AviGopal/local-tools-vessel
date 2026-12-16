@@ -406,4 +406,35 @@ describe("fs_edit with operational gap selection", () => {
       if (savedEdit.d === undefined) delete process.env.DISCOVERY_ENDPOINT; else process.env.DISCOVERY_ENDPOINT = savedEdit.d;
     }
   });
+
+  it("[MUST-FAIL] resolver_graduation on a vessel with src/graduated/index.ts requires a new/updated module under src/graduated/", async () => {
+    g(SEED, "pull", "-q", "origin", "dev");
+    mkdirSync(join(SEED, "src", "graduated"), { recursive: true, mode: 0o755 });
+    writeFileSync(join(SEED, "src", "graduated", "index.ts"), "export const graduated = new Map();\n");
+    commitAll(SEED, "add graduated loader");
+    g(SEED, "push", "-q", "origin", "HEAD:dev");
+    try {
+      const gap = { gap_id: "graduation:demo-batch", operational: true as const, category: "resolver_graduation", only_tests: [] };
+      const bad = await changeOf({
+        "src/calc.ts": "export const add = (a: number, b: number): number => a + b;\n",
+        "src/grad_bad.test.ts": 'import { expect, test } from "bun:test";\nimport { add } from "./calc";\ntest("adds", () => { expect(add(2, 3)).toBe(5); });\n',
+      });
+      const badDiff = await diffClone(bad.cwd, made.get(bad.cwd)!, ["file"], gap);
+      if (!("tree" in badDiff)) throw new Error(JSON.stringify(badDiff));
+      expect(badDiff.check).toMatchObject({ ran: false, passed: false, why: expect.stringContaining("src/graduated/") });
+
+      const good = await changeOf({
+        "src/graduated/batch_op.ts": "export const batchDouble = (xs: number[]): number[] => xs.map((x) => x * 2);\n",
+        "src/grad_good.test.ts": 'import { expect, test } from "bun:test";\nimport { existsSync } from "node:fs";\nimport { join } from "node:path";\ntest("loads graduated batch_op", async () => { expect(existsSync(join(import.meta.dir, "graduated", "batch_op.ts"))).toBe(true); const m = await import("./graduated/batch_op"); expect(m.batchDouble([2, 3])).toEqual([4, 6]); });\n',
+      });
+      const goodDiff = await diffClone(good.cwd, made.get(good.cwd)!, ["file"], gap);
+      if (!("tree" in goodDiff)) throw new Error(JSON.stringify(goodDiff));
+      expect(goodDiff.check).toMatchObject({ ran: true, passed: true, exit_code: 0, regressed: [] });
+    } finally {
+      g(SEED, "pull", "-q", "origin", "dev");
+      rmSync(join(SEED, "src", "graduated"), { recursive: true, force: true });
+      commitAll(SEED, "remove graduated loader");
+      g(SEED, "push", "-q", "origin", "HEAD:dev");
+    }
+  });
 });

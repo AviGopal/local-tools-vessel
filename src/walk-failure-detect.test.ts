@@ -475,4 +475,24 @@ describe("Walkable unserved capability lifecycle", () => {
     expect(closedReal?.status).toBe("closed");
     expect(String(closedReal?.closed_reason)).toContain("10x quiet_rows");
   });
+
+  it("[MUST-FAIL] post-infra_window recurrence on an open walk_failure class emits a reopened row with post_deploy_falsified: true", async () => {
+    rule({ min_count: 2, min_roots: 2, window_rows: 100, quiet_rows: 50 });
+    rows.push({ id: "repo-walk", seq: ++head, shape: "repository", role: "owner", repo: "walk-vessel", branch: "dev" });
+    const stall = (root: string) => rows.push({ id: `st${++head}`, seq: head, shape: "failure", role: "walk", kind: "stall", root, selections: 10, since_seq: head - 1, input_refs: [root] });
+    stall("r1");
+    stall("r2");
+    const r1 = await report();
+    expect(r1.classes[0]?.action).toBe("opened");
+    const g1 = gapRows().at(-1)!;
+    expect(g1.repo).toBe("walk-vessel");
+
+    // Deploy walk-vessel via owner infra_window, then another stall occurs after infra_window
+    rows.push({ id: "iw-walk-1", seq: ++head, shape: "infra_window", role: "owner", window_id: "iw-walk-1", from_seq: head - 1, to_seq: head, statuses: [0], installed: [{ repo: "walk-vessel", commit: "4440a22935c8", vessel: "walk" }] });
+    stall("r3");
+    const r2 = await report();
+    expect(r2.classes[0]?.action).toBe("reopened");
+    const g2 = gapRows().at(-1)!;
+    expect(g2).toMatchObject({ status: "open", post_deploy_falsified: true, reopened: 1 });
+  });
 });

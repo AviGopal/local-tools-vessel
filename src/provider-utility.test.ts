@@ -170,4 +170,58 @@ describe("local-tools numeric trace-compile and provider_utility evolution", () 
     expect(fanGap).toBeDefined()
     expect(fanGap).toMatchObject({ walkable: true, repo: "horizon-vessel", category: "resolver_graduation", repeated_shape: "hz_item" })
   })
+
+  test("[MUST-FAIL] posteriorDriftCheck leaves walk_failure closure to runtime, resets stalled graduation on new infra_window, and falsifies unused post-deploy graduations", async () => {
+    // 1. Open walk_failure gap is NOT closed by passObs in posteriorDriftCheck
+    const wfRows: any[] = [
+      { id: "g-wf", seq: 10, t: ts(10), shape: "gap", role: "detector", gap_id: "walk-failure:abc", status: "open", category: "walk_failure", repo: "walk-vessel" },
+      { id: "obs-wf", seq: 20, t: ts(20), shape: "gapObservation", role: "walk", gap_id: "walk-failure:abc", before: "failed", after: "passed", on_branch: true, range_is_walks: true, check_files_untouched: true },
+    ]
+    const wWf: Array<Record<string, unknown>> = []
+    const rWf = await posteriorDriftCheck({ rows: wfRows }, { write: async (r) => { wWf.push(r); return true } })
+    expect(rWf.closed).toBe(0)
+    expect(wWf.some((r) => r.gap_id === "walk-failure:abc" && r.status === "closed")).toBe(false)
+
+    // 2. Stalled graduation gap resets via operational_episode_reset and re-opens after a new horizon-vessel infra_window
+    const tpl = { shape: "activity_template", id: "tpl-grad-reset-1234", seq: 2, t: ts(2), role: "walk", own_stats: { n: 8, alpha: 8, beta: 1, from: "cell" } }
+    const gid = `graduation:${tpl.id.slice(0, 16)}`
+    const resetRows: any[] = [
+      tpl,
+      { id: "g-stalled", seq: 10, t: ts(10), shape: "gap", role: "detector", gap_id: gid, status: "open", category: "resolver_graduation", repo: "horizon-vessel", template_ref: tpl.id },
+      { id: "f-stalled", seq: 15, t: ts(15), shape: "failure", role: "walk", root: "g-stalled", ends: "stall" },
+      { id: "iw-hz-new", seq: 20, t: ts(20), shape: "infra_window", role: "owner", installed: [{ repo: "horizon-vessel", commit: "newsha" }] },
+    ]
+    const wReset: Array<Record<string, unknown>> = []
+    const rReset = await posteriorDriftCheck({ rows: resetRows }, { write: async (r) => { wReset.push(r); return true } })
+    expect(rReset.closed).toBe(1)
+    expect(wReset.some((r) => r.gap_id === gid && r.status === "closed" && r.closed_reason === "operational_episode_reset")).toBe(true)
+    expect(wReset.some((r) => r.gap_id === gid && r.status === "open")).toBe(true)
+
+    // 3. Closed graduation gap is falsified (reopened with post_deploy_falsified: true) if >= 3 post-infra_window world_changed episodes settle without calling a graduated shape
+    const mkWorldEp = (idx: number, base: number, callShape: string, rVal: 0 | 1) => [
+      { id: `wc-${idx}`, seq: base, t: ts(base), shape: "world_changed", role: "detector", bound_shape: "hz_feed" },
+      { id: `sw-${idx}`, seq: base + 1, t: ts(base + 1), shape: "selection", role: "walk", root: `wc-${idx}`, a: `call/${callShape}` },
+      { id: `hw-${idx}`, seq: base + 2, t: ts(base + 2), shape: "hop", role: "walk", phase: "ended", selection_ref: `sw-${idx}`, output: { shape: "out", ok: true } },
+      { id: `ow-${idx}`, seq: base + 3, t: ts(base + 3), shape: "outcome", role: "detector", root: `wc-${idx}`, r: rVal, input_refs: [`wc-${idx}`] },
+    ]
+    const baseClosedGrad: any[] = [
+      tpl,
+      { id: "bs-1", seq: 3, t: ts(3), shape: "boundShape", role: "detector", shape_name: "hz_feed" },
+      { id: "g-open-u", seq: 10, t: ts(10), shape: "gap", role: "detector", gap_id: gid, status: "open", category: "resolver_graduation", repo: "horizon-vessel", template_ref: tpl.id },
+      { id: "g-closed-u", seq: 20, t: ts(20), shape: "gap", role: "detector", gap_id: gid, status: "closed", category: "resolver_graduation", closed_reason: "counterfactual_gap_recheck_passed", repo: "horizon-vessel", template_ref: tpl.id },
+      { id: "iw-hz-deploy", seq: 30, t: ts(30), shape: "infra_window", role: "owner", installed: [{ repo: "horizon-vessel", commit: "gradsha" }] },
+    ]
+    const wUnused: Array<Record<string, unknown>> = []
+    await posteriorDriftCheck({
+      rows: [...baseClosedGrad, ...mkWorldEp(1, 40, "target_inspect", 1), ...mkWorldEp(2, 50, "hz_feed", 0), ...mkWorldEp(3, 60, "target_inspect", 1)],
+    }, { write: async (r) => { wUnused.push(r); return true } })
+    expect(wUnused.some((r) => r.gap_id === gid && r.status === "open" && r.post_deploy_falsified === true && r.reopened === 1)).toBe(true)
+
+    // 4. Stays closed when an r=1 post-deploy episode actually invokes a graduated shape
+    const wUsed: Array<Record<string, unknown>> = []
+    await posteriorDriftCheck({
+      rows: [...baseClosedGrad, ...mkWorldEp(1, 40, "target_inspect", 0), ...mkWorldEp(2, 50, "hn_batch_resolver", 1), ...mkWorldEp(3, 60, "target_inspect", 1)],
+    }, { write: async (r) => { wUsed.push(r); return true } })
+    expect(wUsed.some((r) => r.gap_id === gid && r.status === "open")).toBe(false)
+  })
 })

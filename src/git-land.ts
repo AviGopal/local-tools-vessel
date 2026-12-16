@@ -302,7 +302,12 @@ function silenced(patch: string, added: string[]): string[] {
   }
   return [...out].sort();
 }
-export type GapRef = { gap_id: string; test_file?: string; vessel?: string; operational?: true; only_tests: string[]; lever?: string };
+export type GapRef = { gap_id: string; test_file?: string; vessel?: string; operational?: true; category?: string; only_tests: string[]; lever?: string };
+const gapCategories = new WeakMap<object, string>();
+const categoryOfGap = (gap: GapRef): string | undefined =>
+  gap.category ?? gapCategories.get(gap) ?? (gap.gap_id.startsWith("graduation:") ? "resolver_graduation" : undefined);
+const hasGraduatedModule = (sourceFiles: string[], treeDir: string): boolean =>
+  sourceFiles.some((p) => p.startsWith("src/graduated/") && p !== "src/graduated/index.ts" && p !== "src/graduated/index.js" && TS_SOURCE.test(p) && !OP_TEST_FILE.test(p) && existsSync(join(treeDir, p)));
 export type GapCheck =
   | { gap_id: string; test_file?: string; ran: true; passed: boolean; exit_code: number; out: string; truncated: boolean; regressed: string[] }
   | ({ gap_id?: string; test_file?: string; ran: false; passed: false; why: string; base?: BaseRead } & Partial<Bound>);
@@ -365,7 +370,9 @@ export async function gapOf(rows: Deps["rows"], selectionRef: string | undefined
   const sources = meta?.sources, lever = Array.isArray(sources) && sources.length > 0 ? sources.map(String).join(", ") : undefined;
   if (!suite && (typeof input.test_file !== "string" || input.test_file === "")) {
     if (evidence === undefined && meta?.regression === undefined && typeof g.category === "string" && g.category !== "" && !["failing_test", "typecheck_error"].includes(g.category)) {
-      return { gap_id: String(g.gap_id), operational: true, only_tests: [], ...(lever ? { lever } : {}) };
+      const ref: GapRef = { gap_id: String(g.gap_id), operational: true, only_tests: [], ...(lever ? { lever } : {}) };
+      gapCategories.set(ref, g.category);
+      return ref;
     }
     return { error: `gap ${String(g.gap_id)} names no test file` };
   }
@@ -651,6 +658,15 @@ async function operationalGapCheck(dir: string, gap: GapRef, changed: string, op
   if (testFiles.length === 0) return { gap_id: gap.gap_id, ran: false, passed: false, why: "an operational gap fix must include a [MUST-FAIL] *.test.* file that fails on the base and passes on the change" };
   const opBase = await opBaseOut();
   if (typeof opBase !== "string") return { gap_id: gap.gap_id, ran: false, passed: false, why: opBase.why };
+  if (categoryOfGap(gap) === "resolver_graduation" && existsSync(join(opBase, "src/graduated/index.ts")) && !hasGraduatedModule(sourceFiles, dir)) {
+    return {
+      gap_id: gap.gap_id,
+      test_file: testFiles.join(", "),
+      ran: false,
+      passed: false,
+      why: "a resolver_graduation change on a vessel with src/graduated/index.ts must add or update a TypeScript resolver module under src/graduated/ (excluding src/graduated/index.ts)",
+    };
+  }
   const testLabel = testFiles.join(", "), beforeClean = new Map<string, Set<string>>();
   for (const tf of testFiles) {
     if (!existsSync(join(opBase, tf))) continue;
@@ -904,7 +920,9 @@ function parseGapCheckSpec(g: Row): { gap: GapRef; protectedFiles: string[] } | 
   const protectedFiles = Array.isArray(meta?.protected_files) ? meta.protected_files.map(String) : [];
   if (!suite && (typeof input.test_file !== "string" || input.test_file === "")) {
     if (evidence === undefined && meta?.regression === undefined && typeof g.category === "string" && g.category !== "" && !["failing_test", "typecheck_error"].includes(g.category)) {
-      return { gap: { gap_id: String(g.gap_id), operational: true, only_tests: [], ...(lever ? { lever } : {}) }, protectedFiles };
+      const ref: GapRef = { gap_id: String(g.gap_id), operational: true, only_tests: [], ...(lever ? { lever } : {}) };
+      gapCategories.set(ref, g.category);
+      return { gap: ref, protectedFiles };
     }
     return { error: `gap ${String(g.gap_id)} names no test file` };
   }
@@ -1024,6 +1042,9 @@ export async function recheckGap(callId: string, selectionRef: string | undefine
       const testFiles = changedList.filter((p) => OP_TEST_FILE.test(p) && existsSync(join(commitDir, p)));
       const sourceFiles = changedList.filter((p) => !TEST_SUPPORT.test(p) && !CHECK_CONFIG.test(p));
       if (testFiles.length === 0 || sourceFiles.length === 0) return obs({ on_branch, range_is_walks, check_files_untouched });
+      if (categoryOfGap(gap) === "resolver_graduation" && existsSync(join(baseDir, "src/graduated/index.ts")) && !hasGraduatedModule(sourceFiles, commitDir)) {
+        return obs({ on_branch, range_is_walks, before: "failed", after: "failed", check_files_untouched: false });
+      }
       const beforeClean = new Map<string, Set<string>>();
       for (const tf of testFiles) {
         if (!existsSync(join(baseDir, tf))) continue;

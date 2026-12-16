@@ -60,6 +60,17 @@ export const detect = async (): Promise<Report> => {
   const windows = await read({ shape: "infra_window" });
   if (!Array.isArray(windows)) return windows;
   const cut = cutInWindow(windows), asRead = (parts as Row[][]).flat(), pool = asRead.filter((r) => !cut(r));
+  const latestInfraSeqByRepo = new Map<string, number>();
+  for (const w of windows) {
+    if (w.role !== "owner" || w.retracted === true || w.retired === true) continue;
+    const repos = [
+      ...[w.installed ?? []].flat().map((x) => (typeof x === "object" && x !== null ? String((x as { repo?: unknown }).repo ?? "") : "")),
+      ...[w.repos ?? []].flat().map(String),
+    ].filter(Boolean);
+    for (const rp of repos) {
+      if (w.seq > (latestInfraSeqByRepo.get(rp) ?? 0)) latestInfraSeqByRepo.set(rp, w.seq);
+    }
+  }
   const fromIds = [...new Set(pool.filter((r) => r.shape === "selection" && typeof r.from === "string").map((r) => String(r.from)))];
   const asked = fromIds.length === 0 ? [] : await read({ ids: fromIds });
   if (!Array.isArray(asked)) return asked;
@@ -131,17 +142,19 @@ export const detect = async (): Promise<Report> => {
     const filed: Filed = { gap_id, class: k.key, tool: k.tool, count: k.failures.length, roots: k.roots.length, walkable: !k.infra, action: "below" };
     if (prev !== undefined && prev.status !== "open" && k.last_seq <= prev.seq && !(k.unserved !== undefined && !k.infra && (activeRepair(gap_id) || k.roots.some((r) => openRootIds.has(r))))) { out.push({ ...filed, action: "unchanged" }); continue; }
     if (!due && (prev === undefined || prev.status !== "open")) { out.push(filed); continue; }
-    const reopened = Number(prev?.reopened ?? 0) + (prev !== undefined && prev.status !== "open" ? 1 : 0);
     const resolvedRepo = !k.infra
       ? (k.tool === STALL ? (ownerRepos.size === 0 || ownerRepos.has("walk-vessel") ? "walk-vessel" : undefined)
         : (k.vessel_id ? repoByVessel.get(k.vessel_id.split("@")[0]!) : undefined))
       : undefined;
-    const row = { gap_id, status: "open", category: "walk_failure", walkable: !k.infra, ...(resolvedRepo ? { repo: resolvedRepo } : {}), tool: k.tool, ...(k.class !== undefined ? { class: k.class } : {}), ...(k.vessel_id !== undefined ? { vessel_id: k.vessel_id } : {}), ...(k.unserved !== undefined ? { unserved: k.unserved } : {}), kind: k.kind, refused: k.refused,
+    const infraSeq = resolvedRepo ? (latestInfraSeqByRepo.get(resolvedRepo) ?? 0) : 0;
+    const postDeployRecurred = prev !== undefined && infraSeq > Number(prev.seq ?? 0) && k.last_seq > infraSeq;
+    const reopened = Number(prev?.reopened ?? 0) + (prev !== undefined && (prev.status !== "open" || postDeployRecurred) ? 1 : 0);
+    const row = { gap_id, status: "open", category: "walk_failure", walkable: !k.infra, ...(resolvedRepo ? { repo: resolvedRepo } : {}), ...(postDeployRecurred ? { post_deploy_falsified: true } : {}), tool: k.tool, ...(k.class !== undefined ? { class: k.class } : {}), ...(k.vessel_id !== undefined ? { vessel_id: k.vessel_id } : {}), ...(k.unserved !== undefined ? { unserved: k.unserved } : {}), kind: k.kind, refused: k.refused,
       blames: k.blames, waits_for: k.waits_for, status_band: k.status_band, signature: k.signature.slice(0, 500), example: k.example,
       count: k.failures.length, root_count: k.roots.length, roots: k.roots.slice(-EVIDENCE), evidence: k.failures.slice(-EVIDENCE),
       first_seq: k.first_seq, last_seq: k.last_seq, reopened, window_rows: rule.window_rows, head: at }
-    const same = prev !== undefined && prev.status === "open" && prev.walkable === row.walkable && prev.class === row.class && prev.vessel_id === row.vessel_id && prev.unserved === row.unserved;
-    filed.action = same ? "unchanged" : prev === undefined ? "opened" : prev.status !== "open" ? "reopened" : "updated";
+    const same = !postDeployRecurred && prev !== undefined && prev.status === "open" && prev.walkable === row.walkable && prev.class === row.class && prev.vessel_id === row.vessel_id && prev.unserved === row.unserved;
+    filed.action = same ? "unchanged" : prev === undefined ? "opened" : (prev.status !== "open" || postDeployRecurred) ? "reopened" : "updated";
     if (!same) await put(row);
     out.push(filed);
   }
