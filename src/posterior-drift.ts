@@ -172,12 +172,31 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
     }
   }
   const poolById = new Map(fullPool.map((r) => [r.id, r]))
+  const repoByVessel = new Map<string, string>()
+  for (const r of fullPool.filter((x) => x.shape === "repository" && x.role === "owner" && x.retired !== true).sort((a, b) => a.seq - b.seq)) {
+    const repo = typeof r.repo === "string" ? r.repo : ""
+    const vid = typeof r.vessel_id === "string" && r.vessel_id !== "" ? r.vessel_id : repo
+    if (repo !== "" && vid !== "") repoByVessel.set(vid, repo)
+  }
   const walkOutBySel = new Map<string, Row[]>()
   const endedHopBySel = new Map<string, Row[]>()
   const selsByRootId = new Map<string, Row[]>()
+  const reposByCalledShape = new Map<string, Set<string>>()
   for (const r of fullPool) {
-    if (r.shape === "selection" && r.role === "walk" && typeof r.root === "string") {
-      const list = selsByRootId.get(r.root); if (list) list.push(r); else selsByRootId.set(r.root, [r])
+    if (r.shape === "selection" && r.role === "walk") {
+      if (typeof r.root === "string") {
+        const list = selsByRootId.get(r.root); if (list) list.push(r); else selsByRootId.set(r.root, [r])
+      }
+      if (String(r.a ?? "").startsWith("call/")) {
+        const [sh = "", atVid = ""] = String(r.a).slice(5).split("@")
+        const rawVid = typeof r.vessel_id === "string" && r.vessel_id !== "" ? r.vessel_id : atVid
+        if (sh && rawVid) {
+          const rp = repoByVessel.get(rawVid) ?? rawVid
+          let set = reposByCalledShape.get(sh)
+          if (!set) { set = new Set(); reposByCalledShape.set(sh, set) }
+          set.add(rp)
+        }
+      }
     }
     if (typeof r.selection_ref === "string") {
       if (r.shape === "hop" && r.phase === "ended") {
@@ -208,7 +227,8 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
       }
     }
     const cutoffSeq = landSeq ?? Math.min(passObs.get(gid) ?? Infinity, Number(prevG.seq ?? 0))
-    const installSeq = (infraSeqsByRepo.get(repoName) ?? []).find((sq) => sq > cutoffSeq)
+    const latestInfraSeq = latestInfraSeqByRepo.get(repoName)
+    const installSeq = latestInfraSeq !== undefined && latestInfraSeq > cutoffSeq ? latestInfraSeq : undefined
     if (installSeq === undefined) return false
     const fanoutSlug = gid.startsWith("graduation:fanout:") ? (gid.slice("graduation:fanout:".length).split(":")[0] ?? "") : ""
     const tplWhere = typeof prevG.template_ref === "string" ? (tplById.get(prevG.template_ref)?.sig as { where?: unknown } | undefined)?.where : undefined
@@ -235,11 +255,30 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
     }
     if (postEps.length < 3) return false
     const NON_GRADUATED_HORIZON_SHAPES = new Set(["target_inspect", "target_probe", "shape_bind", "target_watch"])
+    const isGradShapeName = (sh: string): boolean =>
+      sh !== "" && !RESERVED_OPEN_TARGETS.has(sh) && !NON_GRADUATED_HORIZON_SHAPES.has(sh) && !boundShapeNames.has(sh)
     const usedGrad = postEps.some((ep) => ep.r === 1 && (selsByRootId.get(ep.rootId) ?? []).some((s) => {
-      if (failedSels.has(s.id) || !String(s.a ?? "").startsWith("call/")) return false
-      if ((endedHopBySel.get(s.id) ?? []).length === 0 && (walkOutBySel.get(s.id) ?? []).length === 0) return false
-      const sh = String(s.a).slice(5).split("@")[0] ?? ""
-      return sh !== "" && !RESERVED_OPEN_TARGETS.has(sh) && !NON_GRADUATED_HORIZON_SHAPES.has(sh) && !boundShapeNames.has(sh)
+      if (failedSels.has(s.id)) return false
+      const act = String(s.a ?? "")
+      if (act.startsWith("call/")) {
+        if ((endedHopBySel.get(s.id) ?? []).length === 0 && (walkOutBySel.get(s.id) ?? []).length === 0) return false
+        const [sh = "", atVid = ""] = act.slice(5).split("@")
+        if (!isGradShapeName(sh)) return false
+        const rawVid = typeof s.vessel_id === "string" && s.vessel_id !== "" ? s.vessel_id : atVid
+        if (rawVid !== "") return (repoByVessel.get(rawVid) ?? rawVid) === repoName
+        const knownRepos = reposByCalledShape.get(sh)
+        if (knownRepos && knownRepos.size > 0) return knownRepos.has(repoName)
+        const outs = walkOutBySel.get(s.id) ?? []
+        const foreignOut = outs.find((x) => typeof x.writer === "string" && x.writer !== "" && x.writer !== "walk-vessel" && (repoByVessel.get(x.writer) ?? x.writer) !== repoName)
+        return foreignOut === undefined
+      }
+      if (act.startsWith("run/")) {
+        return (endedHopBySel.get(s.id) ?? []).some((h) => {
+          const sh = typeof h.pointer_type === "string" ? h.pointer_type : ""
+          return isGradShapeName(sh) && reposByCalledShape.get(sh)?.has(repoName) === true
+        })
+      }
+      return false
     }))
     return !usedGrad
   }
@@ -567,12 +606,6 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
 
   // Provider utility evolution: detect sole/best shape providers whose 200 OK outputs repeatedly settle at r=0,
   // open walkable provider_utility gaps (without `repo`, using `target_repo` + `vessel_id`), and close via gapObservation on r=1 recovery.
-  const repoByVessel = new Map<string, string>()
-  for (const r of fullPool.filter((x) => x.shape === "repository" && x.role === "owner" && x.retired !== true).sort((a, b) => a.seq - b.seq)) {
-    const repo = typeof r.repo === "string" ? r.repo : ""
-    const vid = typeof r.vessel_id === "string" && r.vessel_id !== "" ? r.vessel_id : repo
-    if (repo !== "" && vid !== "") repoByVessel.set(vid, repo)
-  }
   type ProviderEp = { rootId: string; outSeq: number; outId: string; selId: string; r: 0 | 1 }
   const epsByShapeProvider = new Map<string, Map<string, ProviderEp[]>>()
   for (const o of settledOutcomes) {

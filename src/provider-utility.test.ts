@@ -223,5 +223,53 @@ describe("local-tools numeric trace-compile and provider_utility evolution", () 
       rows: [...baseClosedGrad, ...mkWorldEp(1, 40, "target_inspect", 0), ...mkWorldEp(2, 50, "hn_batch_resolver", 1), ...mkWorldEp(3, 60, "target_inspect", 1)],
     }, { write: async (r) => { wUsed.push(r); return true } })
     expect(wUsed.some((r) => r.gap_id === gid && r.status === "open")).toBe(false)
+
+    // 5. Foreign vessel call (concept_write on concept-db-local) does NOT mask an unused horizon-vessel graduation
+    const mkWorldEpWithVessel = (idx: number, base: number, callShape: string, vesselId: string, rVal: 0 | 1) => [
+      { id: `wcv-${idx}`, seq: base, t: ts(base), shape: "world_changed", role: "detector", bound_shape: "hz_feed" },
+      { id: `swv-${idx}`, seq: base + 1, t: ts(base + 1), shape: "selection", role: "walk", root: `wcv-${idx}`, a: `call/${callShape}`, vessel_id: vesselId },
+      { id: `hwv-${idx}`, seq: base + 2, t: ts(base + 2), shape: "hop", role: "walk", phase: "ended", selection_ref: `swv-${idx}`, pointer_type: callShape, output: { shape: "out", ok: true } },
+      { id: `owv-${idx}`, seq: base + 3, t: ts(base + 3), shape: "outcome", role: "detector", root: `wcv-${idx}`, r: rVal, input_refs: [`wcv-${idx}`] },
+    ]
+    const wForeign: Array<Record<string, unknown>> = []
+    await posteriorDriftCheck({
+      rows: [
+        ...baseClosedGrad,
+        ...mkWorldEpWithVessel(1, 40, "concept_write", "concept-db-local", 1),
+        ...mkWorldEpWithVessel(2, 50, "concept_write", "concept-db-local", 1),
+        ...mkWorldEpWithVessel(3, 60, "concept_write", "concept-db-local", 1),
+      ],
+    }, { write: async (r) => { wForeign.push(r); return true } })
+    expect(wForeign.some((r) => r.gap_id === gid && r.status === "open" && r.post_deploy_falsified === true && r.reopened === 1)).toBe(true)
+
+    // 6. Newer horizon-vessel infra_window resets evaluation window; direct horizon-vessel call or run/ macro wrapping it keeps graduation closed
+    const wAfterUpgrade: Array<Record<string, unknown>> = []
+    await posteriorDriftCheck({
+      rows: [
+        ...baseClosedGrad,
+        ...mkWorldEpWithVessel(1, 40, "concept_write", "concept-db-local", 1),
+        ...mkWorldEpWithVessel(2, 50, "concept_write", "concept-db-local", 1),
+        ...mkWorldEpWithVessel(3, 60, "concept_write", "concept-db-local", 1),
+        { id: "iw-hz-upgrade", seq: 70, t: ts(70), shape: "infra_window", role: "owner", installed: [{ repo: "horizon-vessel", commit: "unmasksha" }] },
+        ...mkWorldEpWithVessel(4, 80, "concept_write", "concept-db-local", 1),
+        ...mkWorldEpWithVessel(5, 90, "concept_write", "concept-db-local", 1),
+      ],
+    }, { write: async (r) => { wAfterUpgrade.push(r); return true } })
+    expect(wAfterUpgrade.some((r) => r.gap_id === gid && r.status === "open")).toBe(false)
+
+    const wMacroUsed: Array<Record<string, unknown>> = []
+    await posteriorDriftCheck({
+      rows: [
+        ...baseClosedGrad,
+        { id: "sel-known-grad", seq: 35, t: ts(35), shape: "selection", role: "walk", root: "other", a: "call/hn_batch_resolver", vessel_id: "horizon-vessel" },
+        ...mkWorldEpWithVessel(1, 40, "concept_write", "concept-db-local", 1),
+        { id: "wcm-2", seq: 50, t: ts(50), shape: "world_changed", role: "detector", bound_shape: "hz_feed" },
+        { id: "swm-2", seq: 51, t: ts(51), shape: "selection", role: "walk", root: "wcm-2", a: "run/tpl-grad-macro" },
+        { id: "hwm-2", seq: 52, t: ts(52), shape: "hop", role: "walk", phase: "ended", selection_ref: "swm-2", pointer_type: "hn_batch_resolver", output: { shape: "out", ok: true } },
+        { id: "owm-2", seq: 53, t: ts(53), shape: "outcome", role: "detector", root: "wcm-2", r: 1, input_refs: ["wcm-2"] },
+        ...mkWorldEpWithVessel(3, 60, "concept_write", "concept-db-local", 1),
+      ],
+    }, { write: async (r) => { wMacroUsed.push(r); return true } })
+    expect(wMacroUsed.some((r) => r.gap_id === gid && r.status === "open")).toBe(false)
   })
 })
