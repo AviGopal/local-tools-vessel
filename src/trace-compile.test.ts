@@ -1214,3 +1214,26 @@ describe("A3 trace_compile deterministic sub-chain compiler", () => {
     expect(rLand.written).toBe(1)
   })
 })
+
+
+describe("A3 bookkeeping ctxRows never bind step args", () => {
+  test("[MUST-FAIL] an outcome root row's fields stay literal while a non-bookkeeping ctx row still binds", () => {
+    let seq = 0
+    const row = (shape: string, role: string, rest: Record<string, unknown>) =>
+      ({ shape, role, id: `${shape}-${++seq}`, seq, input_refs: [], ...rest })
+    const oc = row("outcome", "detector", { r: 0, note_path: "/run/this" })
+    const sDf = row("selection", "walk", { root: oc.id, a: "call/git_diff" })
+    const dRow = row("gitDiff", "walk", { call_id: "cb0", selection_ref: sDf.id, cwd: "/run/base", tree: "tr0", input_refs: [oc.id] })
+    const hDfS = row("hop", "walk", { phase: "started", kind: "call", call_id: "cb0", pointer_type: "git_diff", selection_ref: sDf.id, args: { cwd: "/run/base" } })
+    const hDfE = row("hop", "walk", { phase: "ended", kind: "call", call_id: "cb0", selection_ref: sDf.id, output: { shape: "gitDiff", cwd: "/run/base", tree: "tr0" } })
+    const sSt = row("selection", "walk", { root: oc.id, a: "call/git_status" })
+    const hStS = row("hop", "walk", { phase: "started", kind: "call", call_id: "cb1", pointer_type: "git_status", selection_ref: sSt.id, args: { cwd: "/run/base", note: "/run/this" } })
+    const hStE = row("hop", "walk", { phase: "ended", kind: "call", call_id: "cb1", selection_ref: sSt.id, output: { shape: "gitStatus", cwd: "/run/base" } })
+    const tpls = compileEpisodeTraces([oc, sDf, dRow, hDfS, hDfE, sSt, hStS, hStE], oc.id)
+
+    expect(tpls.length).toBe(1)
+    expect(tpls[0]!.sig.in).toEqual(["gitDiff"])
+    expect(tpls[0]!.calls[0]!.pointer).toEqual({ cwd: "{{ sig.in[0].cwd }}" })
+    expect(tpls[0]!.calls[1]!.pointer).toEqual({ cwd: "{{ calls.0.output.cwd }}", note: "/run/this" })
+  })
+})

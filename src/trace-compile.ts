@@ -346,7 +346,7 @@ const extractEpisodeSegments = (
       if (isFailedProbeOut(prevSteps[k]!.out)) continue
       for (const [f, val] of strEntries(prevSteps[k]!.out)) { const next = applyTok(cur, val, () => `{{ calls.${k}.output.${f} }}`); if (next !== cur) return next }
     }
-    for (const { id, shape, row } of ctxRows) for (const [f, val] of strEntries(row)) { const next = applyTok(cur, val, () => onCtx(shape, f, id)); if (next !== cur) cur = next }
+    for (const { id, shape, row } of ctxRows) { if (BOOKKEEPING.has(shape)) continue; for (const [f, val] of strEntries(row)) { const next = applyTok(cur, val, () => onCtx(shape, f, id)); if (next !== cur) cur = next } }
     return cur
   }
   const mapScalar = (v: unknown, fn: (s: string) => string): unknown => {
