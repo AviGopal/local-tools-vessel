@@ -132,8 +132,8 @@ describe("walk_failure_detect", () => {
     const stall = (root: string) => rows.push({ id: `st${++head}`, seq: head, shape: "failure", role: "walk", kind: "stall", root, selections: 60, since_seq: head - 1, input_refs: [root] });
     for (const root of ["82ac", "5449", "010a"]) stall(root);
     const r = await report();
-    expect(r.classes[0]).toMatchObject({ action: "opened", tool: "stall", walkable: true, roots: 3 });
-    expect(gapRows()[0]).toMatchObject({ tool: "stall", status: "open", walkable: true });
+    expect(r.classes[0]).toMatchObject({ action: "opened", tool: "stall", walkable: false, roots: 3 });
+    expect(gapRows()[0]).toMatchObject({ tool: "stall", status: "open", walkable: false });
     filler(1100); // no root said stalled since: quiet alone closes it (there is no tool to call)
     expect((await report()).classes[0].action).toBe("closed");
   });
@@ -478,18 +478,23 @@ describe("Walkable unserved capability lifecycle", () => {
 
   it("[MUST-FAIL] post-infra_window recurrence on an open walk_failure class emits a reopened row with post_deploy_falsified: true", async () => {
     rule({ min_count: 2, min_roots: 2, window_rows: 100, quiet_rows: 50 });
-    rows.push({ id: "repo-walk", seq: ++head, shape: "repository", role: "owner", repo: "walk-vessel", branch: "dev" });
-    const stall = (root: string) => rows.push({ id: `st${++head}`, seq: head, shape: "failure", role: "walk", kind: "stall", root, selections: 10, since_seq: head - 1, input_refs: [root] });
-    stall("r1");
-    stall("r2");
+    rows.push({ id: "repo-hz", seq: ++head, shape: "repository", role: "owner", repo: "horizon-vessel", branch: "dev" });
+    const hzFail = (root: string) => {
+      const s = { id: `s${++head}`, seq: head, shape: "selection", role: "walk", root, a: "call/hz_probe", vessel_id: "horizon-vessel" };
+      const h = { id: `h${++head}`, seq: head, shape: "hop", role: "walk", phase: "started", selection_ref: s.id, call_id: `c${head}`, pointer_type: "hz_probe", args: {} };
+      const x = { id: `f${++head}`, seq: head, shape: "failure", role: "walk", selection_ref: s.id, call_id: h.call_id, input_refs: [root], status: 400, blames: "request", body: "bad input" };
+      rows.push(s, h, x);
+    };
+    hzFail("r1");
+    hzFail("r2");
     const r1 = await report();
     expect(r1.classes[0]?.action).toBe("opened");
     const g1 = gapRows().at(-1)!;
-    expect(g1.repo).toBe("walk-vessel");
+    expect(g1.repo).toBe("horizon-vessel");
 
-    // Deploy walk-vessel via owner infra_window, then another stall occurs after infra_window
-    rows.push({ id: "iw-walk-1", seq: ++head, shape: "infra_window", role: "owner", window_id: "iw-walk-1", from_seq: head - 1, to_seq: head, statuses: [0], installed: [{ repo: "walk-vessel", commit: "4440a22935c8", vessel: "walk" }] });
-    stall("r3");
+    // Deploy horizon-vessel via owner infra_window, then the same tool failure recurs after infra_window
+    rows.push({ id: "iw-hz-1", seq: ++head, shape: "infra_window", role: "owner", window_id: "iw-hz-1", from_seq: head - 1, to_seq: head, statuses: [0], installed: [{ repo: "horizon-vessel", commit: "4440a22935c8", vessel: "horizon-vessel" }] });
+    hzFail("r3");
     const r2 = await report();
     expect(r2.classes[0]?.action).toBe("reopened");
     const g2 = gapRows().at(-1)!;

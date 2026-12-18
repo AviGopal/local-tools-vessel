@@ -38,7 +38,7 @@ export const classesOf = (pool: Row[], ownRoots: Map<ClassKey, ReadonlySet<strin
       const root = typeof f.root === "string" && f.root !== "" ? f.root : "move:stall"
       if (ownRoots.get(key)?.has(root) === true) continue
       const k = out.get(key) ?? { key, tool: STALL, kind: STALL, status_band: band(f.status), signature: "", example: "",
-        failures: [], roots: [], first_seq: f.seq, last_seq: f.seq, infra: false }
+        failures: [], roots: [], first_seq: f.seq, last_seq: f.seq, infra: true }
       k.failures.push(f.id)
       if (!k.roots.includes(root)) k.roots.push(root)
       k.last_seq = f.seq

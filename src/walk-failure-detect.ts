@@ -142,10 +142,7 @@ export const detect = async (): Promise<Report> => {
     const filed: Filed = { gap_id, class: k.key, tool: k.tool, count: k.failures.length, roots: k.roots.length, walkable: !k.infra, action: "below" };
     if (prev !== undefined && prev.status !== "open" && k.last_seq <= prev.seq && !(k.unserved !== undefined && !k.infra && (activeRepair(gap_id) || k.roots.some((r) => openRootIds.has(r))))) { out.push({ ...filed, action: "unchanged" }); continue; }
     if (!due && (prev === undefined || prev.status !== "open")) { out.push(filed); continue; }
-    const resolvedRepo = !k.infra
-      ? (k.tool === STALL ? (ownerRepos.size === 0 || ownerRepos.has("walk-vessel") ? "walk-vessel" : undefined)
-        : (k.vessel_id ? repoByVessel.get(k.vessel_id.split("@")[0]!) : undefined))
-      : undefined;
+    const resolvedRepo = !k.infra && k.vessel_id ? repoByVessel.get(k.vessel_id.split("@")[0]!) : undefined;
     const infraSeq = resolvedRepo ? (latestInfraSeqByRepo.get(resolvedRepo) ?? 0) : 0;
     const postDeployRecurred = prev !== undefined && infraSeq > Number(prev.seq ?? 0) && k.last_seq > infraSeq;
     const reopened = Number(prev?.reopened ?? 0) + (prev !== undefined && (prev.status !== "open" || postDeployRecurred) ? 1 : 0);

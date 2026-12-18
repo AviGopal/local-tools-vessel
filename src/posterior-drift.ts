@@ -282,7 +282,7 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
     }))
     return !usedGrad
   }
-  const gradFindings: Array<Record<string, unknown>> = [], superposedFindings: Array<Record<string, unknown>> = [], decayedTpls: Row[] = []
+  const gradFindings: Array<Record<string, unknown>> = [], superposedFindings: Array<Record<string, unknown>> = [], decayedTplIds = new Set<string>()
   const earnedTpls = tplRows.filter((t) => (t.role === "walk" || t.role === "described") && t.retired !== true && !scheduledTpls.has(t.id))
   const statsByTpl = new Map<string, { n?: number; alpha?: number; beta?: number; from?: string }>()
   const statsBySchema = new Map<string, { n?: number; alpha?: number; beta?: number; from?: string }>()
@@ -303,7 +303,7 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
       if (!st || st.from === "kind" || st.from === "none") return
       const a = Number(st.alpha ?? 1), b = Number(st.beta ?? 1), n = typeof st.n === "number" ? Number(st.n) : Math.max(0, a + b - 2)
       if (n >= 6 && betaUB95(a, b) < 0.25) {
-        decayedTpls.push(tpl)
+        decayedTplIds.add(tpl.id)
         return
       }
       if (!isGraduatableTpl(tpl)) return
@@ -380,6 +380,7 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
   }
   const unparamByIn = new Map<string, Row[]>()
   for (const tpl of earnedTpls) {
+    if (decayedTplIds.has(tpl.id)) continue
     if (!isCleanTplForTopology(tpl)) continue
     const sigIn = (tpl.sig as { in?: unknown } | undefined)?.in
     if (!Array.isArray(sigIn) || sigIn.length !== 1) continue
@@ -532,6 +533,7 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
   }
   const failedSelsAll = new Set(fullPool.filter(debitedFailure).map((r) => String(r.selection_ref)))
   for (const tpl of earnedTpls) {
+    if (decayedTplIds.has(tpl.id)) continue
     const st = statsByTpl.get(tpl.id)
     if (!st || st.from === "kind" || st.from === "none") continue
     const a = Number(st.alpha ?? 1), b = Number(st.beta ?? 1), n = typeof st.n === "number" ? Number(st.n) : Math.max(0, a + b - 2)
@@ -750,9 +752,6 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
 
   let written = 0, closed = 0
   if (pointer.write !== false) {
-    for (const tpl of decayedTpls) {
-      if (await writeFn({ ...stripMeta(tpl), shape: "activity_template", retired: true }, WRITER, "detector")) written++
-    }
     for (const { gid, g, openEp, opSel } of providerClosures) {
       const epKey = `${gid}|${openEp.id}`
       if (opSel && !opVerified.has(epKey) && await writeFn({ shape: "gapObservation", gap_id: gid, operational_verified: true, verified_selection_ref: opSel.id, before: "failed", after: "passed", input_refs: [openEp.id, opSel.id] }, WRITER, "detector")) {
