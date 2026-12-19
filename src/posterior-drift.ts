@@ -165,6 +165,8 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
     const repos = [...new Set([
       ...[r.installed ?? []].flat().map((x) => (typeof x === "object" && x !== null ? String((x as { repo?: unknown }).repo ?? "") : "")),
       ...[r.repos ?? []].flat().map(String),
+      typeof r.repo === "string" ? r.repo : "",
+      typeof r.vessel_id === "string" ? r.vessel_id : "",
     ].filter(Boolean))]
     for (const rp of repos) {
       if (r.seq > (latestInfraSeqByRepo.get(rp) ?? 0)) latestInfraSeqByRepo.set(rp, r.seq)
@@ -750,6 +752,81 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
     })
   }
 
+  const gradShapesByRoot = new Map<string, Set<string>>()
+  for (const r of fullPool) {
+    if (r.shape !== "gitDiff" || typeof r.shape_name !== "string" || r.shape_name === "") continue
+    const sel = typeof r.selection_ref === "string" ? poolById.get(r.selection_ref) : undefined
+    const rid = typeof r.root === "string" && r.root !== "" ? r.root : typeof sel?.root === "string" ? sel.root : ""
+    if (!rid) continue
+    let set = gradShapesByRoot.get(rid)
+    if (!set) { set = new Set(); gradShapesByRoot.set(rid, set) }
+    set.add(r.shape_name)
+  }
+  const latestDeployedLandByRepo = new Map<string, { rowId: string; seq: number; repo: string; head: string; deploySeq: number; gradShapes: Set<string> }>()
+  const landEntries: Array<{ rowId: string; seq: number; repo: string; head: string; rootId: string }> = []
+  for (const r of fullPool) {
+    if (r.shape === "hop" && r.phase === "ended" && typeof r.output === "object" && r.output !== null) {
+      const out = r.output as Record<string, unknown>
+      if (out.shape === "gitLand" && out.ok === true && out.pushed === true && typeof out.repo === "string" && out.repo !== "" && typeof out.head === "string" && out.head !== "") {
+        const sel = typeof r.selection_ref === "string" ? poolById.get(r.selection_ref) : undefined
+        const rid = typeof r.root === "string" && r.root !== "" ? r.root : typeof sel?.root === "string" ? sel.root : ""
+        landEntries.push({ rowId: r.id, seq: r.seq, repo: out.repo, head: out.head, rootId: rid })
+      }
+    } else if (r.shape === "gitLand" && r.ok === true && r.pushed === true && typeof r.repo === "string" && r.repo !== "" && typeof r.head === "string" && r.head !== "") {
+      const sel = typeof r.selection_ref === "string" ? poolById.get(r.selection_ref) : undefined
+      const rid = typeof r.root === "string" && r.root !== "" ? r.root : typeof sel?.root === "string" ? sel.root : ""
+      landEntries.push({ rowId: r.id, seq: r.seq, repo: r.repo, head: r.head, rootId: rid })
+    }
+  }
+  for (const le of landEntries.sort((a, b) => a.seq - b.seq)) {
+    const infraSeqs = infraSeqsByRepo.get(le.repo) ?? []
+    const deploySeq = infraSeqs.find((s) => s > le.seq)
+    if (deploySeq === undefined) continue
+    latestDeployedLandByRepo.set(le.repo, {
+      rowId: le.rowId,
+      seq: le.seq,
+      repo: le.repo,
+      head: le.head,
+      deploySeq,
+      gradShapes: new Set(le.rootId ? (gradShapesByRoot.get(le.rootId) ?? []) : []),
+    })
+  }
+  const producerFindings: Array<Record<string, unknown>> = []
+  for (const [repo, land] of latestDeployedLandByRepo) {
+    for (const o of settledOutcomes) {
+      if (o.role !== "person" || o.r !== 0 || o.seq <= land.deploySeq) continue
+      const rootId = typeof o.root === "string" && o.root !== ""
+        ? o.root
+        : [o.input_refs ?? []].flat().map(String).find((id) => { const ref = poolById.get(id); return ref !== undefined && (ref.shape === "world_changed" || ref.shape === "gap") })
+      if (!rootId) continue
+      const epSels = selsByRootId.get(rootId) ?? []
+      let matchedCap: string | undefined
+      for (const s of epSels) {
+        if (!String(s.a ?? "").startsWith("call/")) continue
+        const [sh = "", atVid = ""] = String(s.a).slice(5).split("@")
+        if (sh && land.gradShapes.has(sh)) { matchedCap = sh; break }
+        const rawVid = typeof s.vessel_id === "string" && s.vessel_id !== "" ? s.vessel_id : atVid
+        const selRepo = rawVid ? (repoByVessel.get(rawVid) ?? rawVid) : ""
+        if (selRepo === repo || (sh !== "" && reposByCalledShape.get(sh)?.has(repo))) { matchedCap = sh || repo; break }
+      }
+      if (!matchedCap) continue
+      producerFindings.push({
+        shape: GAP_SHAPE,
+        gap_id: `producer-regression:${repo}:${land.head.slice(0, 12)}`,
+        status: "open",
+        walkable: true,
+        category: "producer_regression",
+        severity: "high",
+        repo,
+        landed_head: land.head,
+        goal_vector: { gitLand: 1, gapObservation: 1 },
+        summary: `Post-deploy person outcome r=0 (${o.id}) on ${matchedCap} after ${repo} commit ${land.head.slice(0, 12)}; inspect and repair the landed change.`,
+        input_refs: [land.rowId, o.id],
+      })
+      break
+    }
+  }
+
   let written = 0, closed = 0
   if (pointer.write !== false) {
     for (const { gid, g, openEp, opSel } of providerClosures) {
@@ -822,7 +899,11 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
         }
       }
       const gradTpl = gid.startsWith("graduation:") && typeof g.template_ref === "string" ? tplById.get(g.template_ref) : undefined
+      const prodRegRepo = (g.category === "producer_regression" || gid.startsWith("producer-regression:")) && typeof g.repo === "string" ? g.repo : ""
+      const prodRegLatest = prodRegRepo ? latestDeployedLandByRepo.get(prodRegRepo) : undefined
+      const prodRegSuperseded = prodRegLatest !== undefined && typeof g.landed_head === "string" && prodRegLatest.head !== g.landed_head && prodRegLatest.deploySeq > Number(g.seq ?? 0)
       const row = g.category === "self_check" ? { shape: GAP_SHAPE, gap_id: g.gap_id, status: "closed", walkable: false, category: "self_check", closed_reason: "retired_self_check_detector" }
+        : prodRegSuperseded ? { ...stripMeta(g), status: "closed", walkable: false, closed_reason: "superseded_by_newer_git_land" }
         : g.category !== "walk_failure" && (passObs.get(gid) ?? -1) > Number(g.seq ?? 0) ? { ...stripMeta(g), status: "closed", closed_reason: "counterfactual_gap_recheck_passed" }
         : g.category === "code_soundness" ? { ...stripMeta(g), status: "closed", walkable: false, closed_reason: "retired_soundness_detector" }
         : gid.startsWith("graduation:") && typeof g.template_ref === "string" && (!gradTpl || !isGraduatableTpl(gradTpl)) ? { ...stripMeta(g), status: "closed", walkable: false, closed_reason: "unserved_or_retired_template" }
@@ -832,7 +913,7 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
         : gid === "pull-sync-walk-trees-unreclaimed" && wtScan !== undefined && wtScan.total <= 50 ? { ...stripMeta(g), status: "closed", closed_reason: "walk_trees_reclaimed_below_threshold" } : undefined
       if (row && await writeFn(row, WRITER, "detector")) { written++; closed++ }
     }
-    for (const g of [...gaps, ...opFindings, ...gradFindings, ...superposedFindings, ...providerFindings]) if (latestGap.get(String(g.gap_id))?.status !== "open" && await writeFn(g, WRITER, "detector")) written++
+    for (const g of [...gaps, ...opFindings, ...gradFindings, ...superposedFindings, ...providerFindings, ...producerFindings]) if (latestGap.get(String(g.gap_id))?.status !== "open" && await writeFn(g, WRITER, "detector")) written++
   }
   return { shape: "posteriorDriftReport", ok: true, findings, gaps_count: gaps.length, soundness_count: 0, operational_count: opFindings.length, graduation_count: gradFindings.length, topology_count: superposedFindings.length, provider_utility_count: providerFindings.length, closed, written }
 }
