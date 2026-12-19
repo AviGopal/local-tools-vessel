@@ -98,7 +98,8 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
     for (const b of bs) if (!Array.isArray(b)) return { shape: "posteriorDriftReport", error: b.error }
     rows = [...(bs[0] as Row[]), ...(bs[1] as Row[])]; gapRows = bs[2] as Row[]; obsRows = [...(bs[3] as Row[]), ...(bs[4] as Row[]), ...(bs[7] as Row[])]; tplRows = bs[5] as Row[]; rhythmRows = bs[6] as Row[]; schemaRows = bs[8] as Row[]
     const pm = new Map<string, Row>(); for (const b of bs) for (const r of b as Row[]) pm.set(r.id, r)
-    const missingRoots = [...new Set((bs[0] as Row[]).map((s) => typeof s.root === "string" ? s.root : "").filter((id) => id !== "" && !pm.has(id)))].slice(0, 100)
+    const openPuRefs = (bs[2] as Row[]).filter((g) => g.status === "open" && g.category === "provider_utility").flatMap((g) => [g.input_refs ?? []].flat().map(String))
+    const missingRoots = [...new Set([...(bs[0] as Row[]).map((s) => typeof s.root === "string" ? s.root : ""), ...openPuRefs].filter((id) => id !== "" && !pm.has(id)))].slice(0, 150)
     if (missingRoots.length > 0) { const mr = await readRows({ ids: missingRoots }); if (Array.isArray(mr)) for (const r of mr as Row[]) pm.set(r.id, r) }
     fullPool = [...pm.values()]
   } else { gapRows = rows; obsRows = rows; tplRows = rows.filter((r) => r.shape === "activity_template"); rhythmRows = rows.filter((r) => r.shape === "rhythm"); schemaRows = rows.filter((r) => r.shape === "shape_schema"); fullPool = rows; head = rows.reduce((m, r) => Math.max(m, r.seq), 0) }
@@ -208,8 +209,13 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
       }
     }
   }
+  const isCountedOutcome = (o: Row): boolean =>
+    o.abstain !== true
+    && o.why !== "superseded_novelty_ask"
+    && o.why !== "unconsumed_passive_supersession"
+    && (o.standing as { counted?: unknown } | undefined)?.counted !== false
   const settledOutcomes = fullPool
-    .filter((o) => o.shape === "outcome" && (o.role === "person" || o.role === "detector") && (o.r === 0 || o.r === 1) && o.why !== "superseded_novelty_ask")
+    .filter((o) => o.shape === "outcome" && (o.role === "person" || o.role === "detector") && (o.r === 0 || o.r === 1) && isCountedOutcome(o))
     .sort((a, b) => a.seq - b.seq)
   const isPostDeployUnusedGraduation = (gid: string, prevG: Row | undefined): boolean => {
     if (!prevG || prevG.status === "open" || prevG.closed_reason !== "counterfactual_gap_recheck_passed") return false
@@ -502,6 +508,8 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
     const filteredNegs = rawNegs.some((x) => x.hasSharedParam === 0) ? rawNegs.filter((x) => x.hasSharedParam === 0) : rawNegs
     const negEntries = filteredNegs.slice(0, 2).map((x) => x.e)
     const negative = negEntries.map((e) => ({ root: e.rootId, input: inputExcerptOf(fullById.get(e.rootId)), skeletons: [...e.skels].slice(0, 2) }))
+    const allDetBoundPos = g.inShape === "world_changed" && posRoots.length > 0 && posRoots.every((id) => { const rr = fullById.get(id); return rr?.role === "detector" && typeof rr.bound_shape === "string" && rr.bound_shape !== "" })
+    const axisInputsHint = allDetBoundPos ? '[{ shape: "world_changed", where: { role: "detector" } }]' : `["${g.inShape}"]`
     superposedFindings.push({
       shape: GAP_SHAPE,
       gap_id: `topology:axis:${g.inShape}:${g.skel.slice(0, 48)}`,
@@ -512,7 +520,7 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
       goal_vector: { shape_schema: 1 },
       input_refs: [...new Set([...posRoots, ...negEntries.map((e) => e.rootId)])],
       contrast: { positive, negative },
-      summary: `Input shape "${g.inShape}" ran ${g.allEps.size} settled episodes sharing sub-chain skeleton "${g.skel}" with diverging literal arguments (${sample}). Coin ONE focused non-constitutional shape_schema with inputs: ["${g.inShape}"] and 1-2 flat optional scalar properties capturing the varying literal token from the input (see contrast.positive[*].varying_tokens) that parameterizes those call arguments: property values and examples MUST be exact substrings present verbatim in the input (never add suffixes, paths, or extensions absent from the input), and the shape is realized whenever that sub-task target appears in the input — even if a compound input also asks additional questions — and left unemitted only when no such target appears in the input.`,
+      summary: `Input shape "${g.inShape}" ran ${g.allEps.size} settled episodes sharing sub-chain skeleton "${g.skel}" with diverging literal arguments (${sample}). Coin ONE focused non-constitutional shape_schema with inputs: ${axisInputsHint} and 1-2 flat optional scalar properties capturing the varying literal token from the input (see contrast.positive[*].varying_tokens) that parameterizes those call arguments: property values and examples MUST be exact substrings present verbatim in the input (never add suffixes, paths, or extensions absent from the input), and the shape is realized whenever that sub-task target appears in the input — even if a compound input also asks additional questions — and left unemitted only when no such target appears in the input.`,
     })
   }
   for (const inShape of [...unparamByIn.keys()].sort((a, b) => a.localeCompare(b))) {
@@ -521,6 +529,11 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
     const hasMisfire = group.some((t) => Number(statsByTpl.get(t.id)?.beta ?? 1) > 1.2)
     if (group.length < 2 && !hasMisfire) continue
     const sample = group.slice(-4).map(callSummaryOf).join("; ").slice(0, 360)
+    const allDetBoundTpls = inShape === "world_changed" && group.length > 0 && group.every((t) => {
+      const w = (t.sig as { where?: unknown } | undefined)?.where
+      return Array.isArray(w) && w.some((x) => typeof x === "object" && x !== null && typeof (x as { bound_shape?: unknown }).bound_shape === "string")
+    })
+    const supInputsHint = allDetBoundTpls ? '[{ shape: "world_changed", where: { role: "detector" } }]' : `["${inShape}"]`
     superposedFindings.push({
       shape: GAP_SHAPE,
       gap_id: `topology:superposed:${inShape}`,
@@ -530,7 +543,7 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
       severity: "medium",
       goal_vector: { shape_schema: 1 },
       input_refs: group.slice(-4).map((t) => t.id),
-      summary: `Input shape "${inShape}" shows superposed work (${sample}). Coin ONE focused non-constitutional shape_schema with inputs: ["${inShape}"] and 1-2 flat optional scalar properties capturing the differentiating coordinate.`,
+      summary: `Input shape "${inShape}" shows superposed work (${sample}). Coin ONE focused non-constitutional shape_schema with inputs: ${supInputsHint} and 1-2 flat optional scalar properties capturing the differentiating coordinate.`,
     })
   }
   const failedSelsAll = new Set(fullPool.filter(debitedFailure).map((r) => String(r.selection_ref)))
@@ -575,7 +588,7 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
     const emittedRows = fullPool.filter((r) => r.role === "described" && r.shape === target && typeof r.root === "string")
     const badRootIds = new Set<string>()
     for (const r of fullPool) {
-      if (r.shape === "outcome" && Number(r.r) === 0) {
+      if (r.shape === "outcome" && Number(r.r) === 0 && isCountedOutcome(r)) {
         for (const ref of [r.input_refs].flat().map(String)) {
           const refRow = fullById.get(ref)
           if (typeof refRow?.root === "string") badRootIds.add(refRow.root)
@@ -730,8 +743,26 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
       fanoutByKey.set(k, rec)
     }
   }
+  const coveredByForEachTpl = (groupSlug: string, shapeName: string): boolean =>
+    tplRows.some((t) => {
+      if (t.retired === true || decayedTplIds.has(t.id) || !Array.isArray(t.calls)) return false
+      const hasMap = (t.calls as Array<{ shape?: unknown; for_each?: { over?: unknown } }>).some(
+        (c) => c?.shape === shapeName && typeof c.for_each?.over === "string" && c.for_each.over.trim() !== "",
+      )
+      if (!hasMap) return false
+      const w = (t.sig as { where?: unknown } | undefined)?.where
+      if (Array.isArray(w)) {
+        const bs = w.map((x) => (typeof x === "object" && x !== null && typeof (x as { bound_shape?: unknown }).bound_shape === "string" ? String((x as { bound_shape: string }).bound_shape) : "")).find(Boolean)
+        if (bs) {
+          const slug = bs.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 32)
+          if (slug !== groupSlug) return false
+        }
+      }
+      return true
+    })
   for (const rec of fanoutByKey.values()) {
     if (rec.roots.length < 2) continue
+    if (coveredByForEachTpl(rec.groupSlug, rec.shape)) continue
     const gid = `graduation:fanout:${rec.groupSlug}:${rec.shape}`.slice(0, 80)
     const prevG = latestGap.get(gid)
     const falsified = isPostDeployUnusedGraduation(gid, prevG)
@@ -750,81 +781,6 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
       input_refs: rec.roots.slice(-3),
       summary: `Credited episodes on ${rec.groupLabel} repeatedly invoke ${rec.shape} (up to ${rec.maxCount}x per episode across ${rec.roots.length} episodes); synthesize a typed graduated resolver in horizon-vessel/src/graduated/ verified against the recorded WAL episodes.`,
     })
-  }
-
-  const gradShapesByRoot = new Map<string, Set<string>>()
-  for (const r of fullPool) {
-    if (r.shape !== "gitDiff" || typeof r.shape_name !== "string" || r.shape_name === "") continue
-    const sel = typeof r.selection_ref === "string" ? poolById.get(r.selection_ref) : undefined
-    const rid = typeof r.root === "string" && r.root !== "" ? r.root : typeof sel?.root === "string" ? sel.root : ""
-    if (!rid) continue
-    let set = gradShapesByRoot.get(rid)
-    if (!set) { set = new Set(); gradShapesByRoot.set(rid, set) }
-    set.add(r.shape_name)
-  }
-  const latestDeployedLandByRepo = new Map<string, { rowId: string; seq: number; repo: string; head: string; deploySeq: number; gradShapes: Set<string> }>()
-  const landEntries: Array<{ rowId: string; seq: number; repo: string; head: string; rootId: string }> = []
-  for (const r of fullPool) {
-    if (r.shape === "hop" && r.phase === "ended" && typeof r.output === "object" && r.output !== null) {
-      const out = r.output as Record<string, unknown>
-      if (out.shape === "gitLand" && out.ok === true && out.pushed === true && typeof out.repo === "string" && out.repo !== "" && typeof out.head === "string" && out.head !== "") {
-        const sel = typeof r.selection_ref === "string" ? poolById.get(r.selection_ref) : undefined
-        const rid = typeof r.root === "string" && r.root !== "" ? r.root : typeof sel?.root === "string" ? sel.root : ""
-        landEntries.push({ rowId: r.id, seq: r.seq, repo: out.repo, head: out.head, rootId: rid })
-      }
-    } else if (r.shape === "gitLand" && r.ok === true && r.pushed === true && typeof r.repo === "string" && r.repo !== "" && typeof r.head === "string" && r.head !== "") {
-      const sel = typeof r.selection_ref === "string" ? poolById.get(r.selection_ref) : undefined
-      const rid = typeof r.root === "string" && r.root !== "" ? r.root : typeof sel?.root === "string" ? sel.root : ""
-      landEntries.push({ rowId: r.id, seq: r.seq, repo: r.repo, head: r.head, rootId: rid })
-    }
-  }
-  for (const le of landEntries.sort((a, b) => a.seq - b.seq)) {
-    const infraSeqs = infraSeqsByRepo.get(le.repo) ?? []
-    const deploySeq = infraSeqs.find((s) => s > le.seq)
-    if (deploySeq === undefined) continue
-    latestDeployedLandByRepo.set(le.repo, {
-      rowId: le.rowId,
-      seq: le.seq,
-      repo: le.repo,
-      head: le.head,
-      deploySeq,
-      gradShapes: new Set(le.rootId ? (gradShapesByRoot.get(le.rootId) ?? []) : []),
-    })
-  }
-  const producerFindings: Array<Record<string, unknown>> = []
-  for (const [repo, land] of latestDeployedLandByRepo) {
-    for (const o of settledOutcomes) {
-      if (o.role !== "person" || o.r !== 0 || o.seq <= land.deploySeq) continue
-      const rootId = typeof o.root === "string" && o.root !== ""
-        ? o.root
-        : [o.input_refs ?? []].flat().map(String).find((id) => { const ref = poolById.get(id); return ref !== undefined && (ref.shape === "world_changed" || ref.shape === "gap") })
-      if (!rootId) continue
-      const epSels = selsByRootId.get(rootId) ?? []
-      let matchedCap: string | undefined
-      for (const s of epSels) {
-        if (!String(s.a ?? "").startsWith("call/")) continue
-        const [sh = "", atVid = ""] = String(s.a).slice(5).split("@")
-        if (sh && land.gradShapes.has(sh)) { matchedCap = sh; break }
-        const rawVid = typeof s.vessel_id === "string" && s.vessel_id !== "" ? s.vessel_id : atVid
-        const selRepo = rawVid ? (repoByVessel.get(rawVid) ?? rawVid) : ""
-        if (selRepo === repo || (sh !== "" && reposByCalledShape.get(sh)?.has(repo))) { matchedCap = sh || repo; break }
-      }
-      if (!matchedCap) continue
-      producerFindings.push({
-        shape: GAP_SHAPE,
-        gap_id: `producer-regression:${repo}:${land.head.slice(0, 12)}`,
-        status: "open",
-        walkable: true,
-        category: "producer_regression",
-        severity: "high",
-        repo,
-        landed_head: land.head,
-        goal_vector: { gitLand: 1, gapObservation: 1 },
-        summary: `Post-deploy person outcome r=0 (${o.id}) on ${matchedCap} after ${repo} commit ${land.head.slice(0, 12)}; inspect and repair the landed change.`,
-        input_refs: [land.rowId, o.id],
-      })
-      break
-    }
   }
 
   let written = 0, closed = 0
@@ -886,6 +842,20 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
         continue
       }
       if (g.status !== "open") continue
+      if (g.category === "provider_utility") {
+        const refOutcomes = [g.input_refs ?? []].flat().map((id) => poolById.get(String(id))).filter((r): r is Row => r !== undefined && r.shape === "outcome")
+        if (refOutcomes.length > 0 && refOutcomes.some((o) => !isCountedOutcome(o)) && refOutcomes.filter((o) => isCountedOutcome(o) && Number(o.r) === 0).length < 3) {
+          if (await writeFn({ ...stripMeta(g), status: "closed", walkable: false, closed_reason: "uncounted_passive_outcomes" }, WRITER, "detector")) { written++; closed++ }
+          continue
+        }
+      }
+      if (gid.startsWith("graduation:fanout:") && typeof g.repeated_shape === "string" && g.repeated_shape !== "") {
+        const fanSlug = gid.slice("graduation:fanout:".length).split(":")[0] ?? ""
+        if (fanSlug !== "" && coveredByForEachTpl(fanSlug, g.repeated_shape)) {
+          if (await writeFn({ ...stripMeta(g), status: "closed", walkable: false, closed_reason: "covered_by_for_each_template" }, WRITER, "detector")) { written++; closed++ }
+          continue
+        }
+      }
       if (g.category === "authority_widening" && g.walkable === undefined) {
         if (await writeFn({ ...stripMeta(g), walkable: false }, WRITER, "detector")) written++
         continue
@@ -899,11 +869,7 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
         }
       }
       const gradTpl = gid.startsWith("graduation:") && typeof g.template_ref === "string" ? tplById.get(g.template_ref) : undefined
-      const prodRegRepo = (g.category === "producer_regression" || gid.startsWith("producer-regression:")) && typeof g.repo === "string" ? g.repo : ""
-      const prodRegLatest = prodRegRepo ? latestDeployedLandByRepo.get(prodRegRepo) : undefined
-      const prodRegSuperseded = prodRegLatest !== undefined && typeof g.landed_head === "string" && prodRegLatest.head !== g.landed_head && prodRegLatest.deploySeq > Number(g.seq ?? 0)
       const row = g.category === "self_check" ? { shape: GAP_SHAPE, gap_id: g.gap_id, status: "closed", walkable: false, category: "self_check", closed_reason: "retired_self_check_detector" }
-        : prodRegSuperseded ? { ...stripMeta(g), status: "closed", walkable: false, closed_reason: "superseded_by_newer_git_land" }
         : g.category !== "walk_failure" && (passObs.get(gid) ?? -1) > Number(g.seq ?? 0) ? { ...stripMeta(g), status: "closed", closed_reason: "counterfactual_gap_recheck_passed" }
         : g.category === "code_soundness" ? { ...stripMeta(g), status: "closed", walkable: false, closed_reason: "retired_soundness_detector" }
         : gid.startsWith("graduation:") && typeof g.template_ref === "string" && (!gradTpl || !isGraduatableTpl(gradTpl)) ? { ...stripMeta(g), status: "closed", walkable: false, closed_reason: "unserved_or_retired_template" }
@@ -913,7 +879,7 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
         : gid === "pull-sync-walk-trees-unreclaimed" && wtScan !== undefined && wtScan.total <= 50 ? { ...stripMeta(g), status: "closed", closed_reason: "walk_trees_reclaimed_below_threshold" } : undefined
       if (row && await writeFn(row, WRITER, "detector")) { written++; closed++ }
     }
-    for (const g of [...gaps, ...opFindings, ...gradFindings, ...superposedFindings, ...providerFindings, ...producerFindings]) if (latestGap.get(String(g.gap_id))?.status !== "open" && await writeFn(g, WRITER, "detector")) written++
+    for (const g of [...gaps, ...opFindings, ...gradFindings, ...superposedFindings, ...providerFindings]) if (latestGap.get(String(g.gap_id))?.status !== "open" && await writeFn(g, WRITER, "detector")) written++
   }
   return { shape: "posteriorDriftReport", ok: true, findings, gaps_count: gaps.length, soundness_count: 0, operational_count: opFindings.length, graduation_count: gradFindings.length, topology_count: superposedFindings.length, provider_utility_count: providerFindings.length, closed, written }
 }

@@ -4,7 +4,7 @@ import { SHAPE_INPUTS } from "./shape-inputs"
 export type TraceRow = Record<string, unknown> & { shape: string; id: string; seq: number }
 export type CompiledTemplate = {
   sig: { in: string[]; out: string[]; where?: Array<Record<string, unknown> | null> }
-  calls: Array<{ shape: string; pointer: Record<string, unknown>; when?: Record<string, unknown> }>
+  calls: Array<{ shape: string; pointer: Record<string, unknown>; when?: Record<string, unknown>; for_each?: { over: string; as?: string; max_items?: number } }>
 }
 const ROOT_GATES = new Set(["outcome", "world_changed", "gap", "request_acts"]), BOOKKEEPING = new Set(["selection", "hop", "failure", "request", "activity_template", "outcome"])
 const STRIP_KEYS = new Set(["type", "writer", "role", "selection_ref", "input_refs", "vessel_id", "target_vessel_id"]), META_KEYS = new Set(["id", "t", "writer", "role", "shape", "selection_ref", "seq", "root", "pool_refs", "input_refs"])
@@ -156,7 +156,7 @@ export const findVilleGuard = (
 const standingOutcomesOf = (pool: TraceRow[]): { standing: Map<string, TraceRow>; rejectedIds: Set<string>; standingOutcomeIds: Set<string> } => {
   const standing = new Map<string, TraceRow>()
   for (const r of [...pool].sort((a, b) => a.seq - b.seq)) {
-    if (r.shape !== "outcome") continue
+    if (r.shape !== "outcome" || r.abstain === true || (r.standing as { counted?: unknown } | undefined)?.counted === false) continue
     const writer = String(r.writer ?? "")
     const targets = [...new Set([...(typeof r.event_ref === "string" && r.event_ref !== "" ? [r.event_ref] : []), ...[r.input_refs ?? []].flat().map(String)])].filter(Boolean)
     for (const tid of targets) standing.set(`${writer}\0${tid}`, r)
@@ -448,18 +448,88 @@ const extractEpisodeSegments = (
       return (rid ? byId.get(rid) : undefined) ?? ctxRows.find((c) => c.shape === sh)?.row
     })
     const stepOuts = g.map((s) => s.out)
+    const ARR_ELEM_RE = /\{\{\s*((?:sig\.in\[\d+\]|calls\.\d+\.output)(?:\.[A-Za-z_][A-Za-z0-9_-]*)*)\.(\d+)((?:\.[A-Za-z_][A-Za-z0-9_-]*)*)\s*\}\}/g
+    const extractElemPattern = (ptr: Record<string, unknown>): { arrPath: string; idx: number; genPtr: Record<string, unknown> } | undefined => {
+      let arrPath: string | undefined, idx: number | undefined, badMatch = false
+      const scan = (v: unknown): void => {
+        if (badMatch) return
+        if (typeof v === "string") {
+          for (const m of v.matchAll(ARR_ELEM_RE)) {
+            const p = m[1]!, n = Number(m[2]!)
+            if (arrPath === undefined) { arrPath = p; idx = n }
+            else if (arrPath !== p || idx !== n) { badMatch = true; return }
+          }
+        } else if (Array.isArray(v)) { for (const x of v) scan(x) }
+        else if (typeof v === "object" && v !== null) { for (const x of Object.values(v)) scan(x) }
+      }
+      scan(ptr)
+      if (badMatch || arrPath === undefined || idx === undefined) return undefined
+      const genPtr = mapStr(ptr, (s) => s.replace(ARR_ELEM_RE, (_m, _p: string, _n: string, sub: string) => `{{ item${sub} }}`)) as Record<string, unknown>
+      return { arrPath, idx, genPtr }
+    }
+    const collapseForEachRuns = (rawCalls: CompiledTemplate["calls"]): CompiledTemplate["calls"] => {
+      const collapsed: CompiledTemplate["calls"] = []
+      const idxMap = new Map<number, number>()
+      let anyCollapsed = false
+      let i = 0
+      while (i < rawCalls.length) {
+        const c = rawCalls[i]!
+        const pat = c.shape !== "activity_template" && c.when === undefined && c.for_each === undefined && !isMutatingShape(c.shape)
+          ? extractElemPattern(c.pointer) : undefined
+        if (pat) {
+          const genKey = JSON.stringify(canonVal(pat.genPtr))
+          const seenIdxs = new Set<number>([pat.idx])
+          let j = i + 1
+          while (j < rawCalls.length) {
+            const cj = rawCalls[j]!
+            if (cj.shape !== c.shape || cj.when !== undefined || cj.for_each !== undefined) break
+            const pj = extractElemPattern(cj.pointer)
+            if (!pj || pj.arrPath !== pat.arrPath || seenIdxs.has(pj.idx) || JSON.stringify(canonVal(pj.genPtr)) !== genKey) break
+            seenIdxs.add(pj.idx)
+            j++
+          }
+          const m = j - i
+          if (m >= 2) {
+            const outIdx = collapsed.length
+            for (let k = i; k < j; k++) idxMap.set(k, outIdx)
+            collapsed.push({
+              shape: c.shape,
+              for_each: { over: pat.arrPath, as: "item", max_items: Math.min(16, Math.max(m, 8)) },
+              pointer: pat.genPtr,
+            })
+            anyCollapsed = true
+            i = j
+            continue
+          }
+        }
+        idxMap.set(i, collapsed.length)
+        collapsed.push(c)
+        i++
+      }
+      if (!anyCollapsed) return rawCalls
+      const remapStr = (s: string): string => s.replace(/\{\{\s*calls\.(\d+)\./g, (m, d: string) => {
+        const mapped = idxMap.get(Number(d))
+        return mapped !== undefined ? `{{ calls.${mapped}.` : m
+      })
+      return collapsed.map((c) => ({
+        ...c,
+        pointer: mapStr(c.pointer, remapStr) as Record<string, unknown>,
+        ...(c.for_each ? { for_each: { ...c.for_each, over: c.for_each.over.replace(/^calls\.(\d+)\./, (m, d: string) => { const mapped = idxMap.get(Number(d)); return mapped !== undefined ? `calls.${mapped}.` : m }) } } : {}),
+      }))
+    }
+    const finalCalls = collapseForEachRuns(calls)
     const detBoundWhere = (rootRow?.role === "detector" && typeof rootRow.bound_shape === "string" && rootRow.bound_shape !== "" && sigIn.includes(rootRow.shape))
       ? sigIn.map((sh) => (sh === rootRow.shape ? { bound_shape: rootRow.bound_shape } : null))
       : undefined
     const mkSig = () => ({ in: sigIn, out: sigOut, ...(detBoundWhere ? { where: detBoundWhere } : {}) })
-    if (calls.length >= 2) return { tpl: { sig: mkSig(), calls }, stepOuts, slotRows }
-    if (calls.length === 1) {
-      const hasInputParam = JSON.stringify(calls[0]!.pointer).includes("{{ sig.in[")
+    if (finalCalls.length >= 2) return { tpl: { sig: mkSig(), calls: finalCalls }, stepOuts, slotRows }
+    if (finalCalls.length === 1) {
+      const hasInputParam = JSON.stringify(finalCalls[0]!).includes("sig.in[")
       const allNonWalkInputs = [...slotRowIds.values()].every((rid) => rid === rootId || byId.get(rid)?.role === "described")
       const verdictGated = prevVerdict !== undefined && Number(prevVerdict.r) === 1
-      if ((hasInputParam && (allNonWalkInputs || verdictGated)) || (allowUnboundSingle && slotRowIds.size === 0)) return { tpl: { sig: mkSig(), calls }, stepOuts, slotRows }
-      if (detBoundWhere && !isIntrospectionOrBindStep(calls[0]!.shape, g[0]!.out, g[0]!.outShapes)) {
-        return { tpl: { sig: mkSig(), calls }, stepOuts, slotRows }
+      if ((hasInputParam && (allNonWalkInputs || verdictGated)) || (allowUnboundSingle && slotRowIds.size === 0)) return { tpl: { sig: mkSig(), calls: finalCalls }, stepOuts, slotRows }
+      if (detBoundWhere && !isIntrospectionOrBindStep(finalCalls[0]!.shape, g[0]!.out, g[0]!.outShapes)) {
+        return { tpl: { sig: mkSig(), calls: finalCalls }, stepOuts, slotRows }
       }
     }
     return undefined
@@ -768,6 +838,7 @@ export const closedEpisodes = (pool: TraceRow[]): Map<string, string> => {
     if (typeof r.selection_ref === "string") { const s = byId.get(r.selection_ref); if (typeof s?.root === "string" && s.root !== "") return s.root }
     return ""
   }
+  const stalledRoots = new Set(pool.filter((r) => r.shape === "failure" && r.role === "walk" && r.ends === "stall" && typeof r.root === "string").map((r) => String(r.root)))
   const prodRootById = new Map<string, string>()
   for (const r of pool) {
     if ((r.role !== "walk" && r.role !== "described") || NON_PROD_SHAPES.has(r.shape) || rejectedIds.has(r.id)) continue
@@ -776,13 +847,14 @@ export const closedEpisodes = (pool: TraceRow[]): Map<string, string> => {
     const rid = rootOfRow(r), rRow = byId.get(rid)
     if (rid === "" || !rRow || rRow.shape === "gap" || rRow.shape === "arm" || rejectedIds.has(rid)) continue
     prodRootById.set(r.id, rid)
+    if (r.shape === "conceptStored" && typeof r.concept_id === "string" && r.concept_id !== "") prodRootById.set(r.concept_id, rid)
   }
   for (const c of pool) {
     if (c.shape === "failure" || (c.role !== "walk" && c.role !== "described") || rejectedIds.has(c.id)) continue
     if (typeof c.selection_ref === "string" && failedSels.has(c.selection_ref)) continue
     if (typeof c.call_id === "string" && pIdx.failedCalls.has(c.call_id)) continue
     const cRoot = rootOfRow(c)
-    if (cRoot === "" || rejectedIds.has(cRoot)) continue
+    if (cRoot === "" || rejectedIds.has(cRoot) || stalledRoots.has(cRoot)) continue
     const cited = [
       ...[c.input_refs ?? []].flat().map(String),
       ...[c.uses ?? []].flat().map(String),
