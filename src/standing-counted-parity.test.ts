@@ -110,4 +110,79 @@ describe("Phase 1 standing.counted parity and provider_utility consolidation", (
       pointer: { id: "{{ item }}" },
     })
   })
+
+  test("[MUST-FAIL] posteriorDriftCheck closes internal gap-diagnostic graduation templates and superseded pull-sync-unhealthy gaps", async () => {
+    const gapDiagTpl = {
+      id: "bce1dec4d3d57cb922265d5a2d3cea62354b7ac9831ecc9564f4c0e80f3d5326",
+      seq: 1,
+      t: ts(1),
+      shape: "activity_template",
+      role: "walk",
+      sig: { in: ["gap"], out: ["uiViewState", "boundedShellResult"] },
+      calls: [
+        { shape: "uiViewState", pointer: { region: "landing" } },
+        { shape: "bounded_shell", pointer: { command: "echo ok" } },
+      ],
+      own_stats: { n: 10, alpha: 10, beta: 1, from: "cell" },
+    }
+    const openGradGap = {
+      id: "g-grad-diag",
+      seq: 10,
+      t: ts(10),
+      shape: "gap",
+      role: "detector",
+      gap_id: "graduation:bce1dec4d3d57cb9",
+      status: "open",
+      walkable: true,
+      repo: "horizon-vessel",
+      category: "resolver_graduation",
+      template_ref: gapDiagTpl.id,
+    }
+    const openUnhealthy = {
+      id: "g-ps-unhealthy",
+      seq: 10,
+      t: ts(10),
+      shape: "gap",
+      role: "detector",
+      gap_id: "pull-sync-unhealthy-local-tools-vessel",
+      status: "open",
+      category: "service_failure",
+    }
+    const openUnhealthyNoInfra = {
+      id: "g-ps-unhealthy-other",
+      seq: 10,
+      t: ts(10),
+      shape: "gap",
+      role: "detector",
+      gap_id: "pull-sync-unhealthy-records-vessel",
+      status: "open",
+      category: "service_failure",
+    }
+    const iwHz = {
+      id: "iw-hz",
+      seq: 700,
+      t: ts(700),
+      shape: "infra_window",
+      role: "owner",
+      installed: [{ repo: "horizon-vessel", commit: "newsha" }],
+    }
+    const iwLt = {
+      id: "iw-lt",
+      seq: 20,
+      t: ts(20),
+      shape: "infra_window",
+      role: "owner",
+      installed: [{ repo: "local-tools-vessel", commit: "newsha" }],
+    }
+
+    const written: Array<Record<string, unknown>> = []
+    const rep = await posteriorDriftCheck(
+      { rows: [gapDiagTpl, openGradGap, openUnhealthy, openUnhealthyNoInfra, iwLt, iwHz], write: true },
+      { write: async (r) => { written.push(r); return true } },
+    )
+    expect(rep.graduation_count).toBe(0)
+    expect(written.some((r) => r.gap_id === "graduation:bce1dec4d3d57cb9" && r.status === "closed" && r.walkable === false && r.closed_reason === "unserved_or_retired_template")).toBe(true)
+    expect(written.some((r) => r.gap_id === "pull-sync-unhealthy-local-tools-vessel" && r.status === "closed" && r.walkable === false && r.closed_reason === "superseded_by_pull_sync_convergence")).toBe(true)
+    expect(written.some((r) => r.gap_id === "pull-sync-unhealthy-records-vessel")).toBe(false)
+  })
 })

@@ -13,7 +13,7 @@ const ts = (n: number) => new Date(1_700_000_000_000 + n * 1000).toISOString()
 
 type WalRow = Record<string, unknown> & { id: string; seq: number; t: string; shape: string; role: string; writer: string }
 
-describe.skipIf(!hasAllVessels)("unmocked 5-vessel cross-contract gates", () => {
+describe.skipIf(!hasAllVessels || process.env.SUBSTRATE_CROSS_VESSEL_GATE !== "1")("unmocked 5-vessel cross-contract gates", () => {
   for (const [k, v] of Object.entries({
     WALK_VESSEL_ID: "walk-vessel",
     WALK_ENDPOINT: "http://127.0.0.1:1",

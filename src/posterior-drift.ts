@@ -94,7 +94,7 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
   if (rows === undefined) {
     const headRes = await resolveRecords({ head: true }); if ("error" in headRes) return { shape: "posteriorDriftReport", error: headRes.error }
     head = Number(unwrap(headRes.body).at_seq ?? 0); const from4k = Math.max(0, head - 4000)
-    const bs = await Promise.all([readRows({ shape: "selection", after_seq: from4k }), readRows({ shape: "failure", after_seq: from4k }), readRows({ shape: GAP_SHAPE, stored: true }), readRows({ shape: "gapObservation", after_seq: from4k }), readRows({ shape: "hop", where: { phase: "ended" }, after_seq: from4k }), readRows({ shape: "activity_template" }), readRows({ shape: "rhythm" }), readRows({ shape: "walkTreesReclaim", after_seq: from4k }), readRows({ shape: "shape_schema" }), readRows({ shape: "outcome", after_seq: from4k }), readRows({ shape: "hop", where: { phase: "started" }, after_seq: from4k }), readRows({ where: { role: "person" }, after_seq: from4k }), readRows({ where: { role: "described" }, after_seq: from4k }), readRows({ where: { role: "walk" }, after_seq: from4k }), readRows({ shape: "repository" }), readRows({ shape: "infra_window", after_seq: from4k }), readRows({ shape: "world_changed", after_seq: from4k }), readRows({ shape: "boundShape" })])
+    const bs = await Promise.all([readRows({ shape: "selection", after_seq: from4k }), readRows({ shape: "failure", after_seq: from4k }), readRows({ shape: GAP_SHAPE, stored: true }), readRows({ shape: "gapObservation", after_seq: from4k }), readRows({ shape: "hop", where: { phase: "ended" }, after_seq: from4k }), readRows({ shape: "activity_template" }), readRows({ shape: "rhythm" }), readRows({ shape: "walkTreesReclaim", after_seq: from4k }), readRows({ shape: "shape_schema" }), readRows({ shape: "outcome", after_seq: from4k }), readRows({ shape: "hop", where: { phase: "started" }, after_seq: from4k }), readRows({ where: { role: "person" }, after_seq: from4k }), readRows({ where: { role: "described" }, after_seq: from4k }), readRows({ where: { role: "walk" }, after_seq: from4k }), readRows({ shape: "repository" }), readRows({ shape: "infra_window" }), readRows({ shape: "world_changed", after_seq: from4k }), readRows({ shape: "boundShape" })])
     for (const b of bs) if (!Array.isArray(b)) return { shape: "posteriorDriftReport", error: b.error }
     rows = [...(bs[0] as Row[]), ...(bs[1] as Row[])]; gapRows = bs[2] as Row[]; obsRows = [...(bs[3] as Row[]), ...(bs[4] as Row[]), ...(bs[7] as Row[])]; tplRows = bs[5] as Row[]; rhythmRows = bs[6] as Row[]; schemaRows = bs[8] as Row[]
     const pm = new Map<string, Row>(); for (const b of bs) for (const r of b as Row[]) pm.set(r.id, r)
@@ -150,11 +150,15 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
     if (tpl.role !== "walk" || tpl.retired === true) return false
     const sigIn = (tpl.sig as { in?: unknown } | undefined)?.in
     if (Array.isArray(sigIn)) {
-      if (sigIn.length === 0 || sigIn.some((s) => typeof s !== "string" || s.trim() === "" || SYNTH_BENCH_RE.test(s) || retiredSchemaTargets.has(s))) return false
+      if (sigIn.length === 0 || sigIn.some((s) => typeof s !== "string" || s.trim() === "" || s === "gap" || SYNTH_BENCH_RE.test(s) || retiredSchemaTargets.has(s))) return false
     }
     if (Array.isArray(tpl.calls)) {
       const cs = tpl.calls as Array<{ shape?: unknown }>
-      if (cs.length === 0 || cs.some((c) => typeof c?.shape !== "string" || c.shape.trim() === "" || SYNTH_BENCH_RE.test(c.shape) || retiredSchemaTargets.has(c.shape))) return false
+      if (
+        cs.length === 0 ||
+        cs.some((c) => typeof c?.shape !== "string" || c.shape.trim() === "" || SYNTH_BENCH_RE.test(c.shape) || retiredSchemaTargets.has(c.shape)) ||
+        cs.every((c) => Object.hasOwn(SHAPE_INPUTS, String(c?.shape ?? "")) || c?.shape === "uiViewState")
+      ) return false
     }
     return true
   }
@@ -860,7 +864,8 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
         if (await writeFn({ ...stripMeta(g), walkable: false }, WRITER, "detector")) written++
         continue
       }
-      if (g.category === "resolver_graduation" && (passObs.get(gid) ?? -1) <= Number(g.seq ?? 0)) {
+      const gradTpl = gid.startsWith("graduation:") && typeof g.template_ref === "string" ? tplById.get(g.template_ref) : undefined
+      if (g.category === "resolver_graduation" && (passObs.get(gid) ?? -1) <= Number(g.seq ?? 0) && (!gid.startsWith("graduation:") || typeof g.template_ref !== "string" || (gradTpl !== undefined && isGraduatableTpl(gradTpl)))) {
         const gradRepo = String(g.repo ?? "horizon-vessel")
         if ((latestInfraSeqByRepo.get(gradRepo) ?? 0) > Number(g.seq ?? 0) && (stalledRoots.has(g.id) || head - Number(g.seq ?? 0) >= 600)) {
           const cr = { ...stripMeta(g), status: "closed", closed_reason: "operational_episode_reset" }
@@ -868,13 +873,13 @@ export const posteriorDriftCheck = async (pointer: Record<string, unknown>, deps
           continue
         }
       }
-      const gradTpl = gid.startsWith("graduation:") && typeof g.template_ref === "string" ? tplById.get(g.template_ref) : undefined
       const row = g.category === "self_check" ? { shape: GAP_SHAPE, gap_id: g.gap_id, status: "closed", walkable: false, category: "self_check", closed_reason: "retired_self_check_detector" }
         : g.category !== "walk_failure" && (passObs.get(gid) ?? -1) > Number(g.seq ?? 0) ? { ...stripMeta(g), status: "closed", closed_reason: "counterfactual_gap_recheck_passed" }
         : g.category === "code_soundness" ? { ...stripMeta(g), status: "closed", walkable: false, closed_reason: "retired_soundness_detector" }
         : gid.startsWith("graduation:") && typeof g.template_ref === "string" && (!gradTpl || !isGraduatableTpl(gradTpl)) ? { ...stripMeta(g), status: "closed", walkable: false, closed_reason: "unserved_or_retired_template" }
         : g.category === "failing_test" && typeof g.summary === "string" && g.summary.startsWith("Not checkable here:") ? { ...stripMeta(g), status: "closed", walkable: false, closed_reason: "check_not_runnable" }
         : gid.startsWith("pull-sync-runtime-behind-clone-") ? { ...stripMeta(g), status: "closed", walkable: false, closed_reason: "superseded_by_pull_sync_convergence" }
+        : gid.startsWith("pull-sync-unhealthy-") && (latestInfraSeqByRepo.get(gid.slice("pull-sync-unhealthy-".length)) ?? 0) > Number(g.seq ?? 0) ? { ...stripMeta(g), status: "closed", walkable: false, closed_reason: "superseded_by_pull_sync_convergence" }
         : g.category === "posterior_drift" && !activeDrift.has(gid) && (hasSels || head - Number(g.seq ?? 0) >= 60) ? { shape: GAP_SHAPE, gap_id: g.gap_id, status: "closed", walkable: false, category: "posterior_drift", closed_reason: "cell_no_longer_repeating_in_window" }
         : gid === "pull-sync-walk-trees-unreclaimed" && wtScan !== undefined && wtScan.total <= 50 ? { ...stripMeta(g), status: "closed", closed_reason: "walk_trees_reclaimed_below_threshold" } : undefined
       if (row && await writeFn(row, WRITER, "detector")) { written++; closed++ }
