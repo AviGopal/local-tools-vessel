@@ -366,6 +366,37 @@ describe("operational gap check", () => {
       regressed: [],
     });
   });
+
+  it("[MUST-FAIL] refuses tautological operational tests that import no repo module and refuses hardcoded external URLs in src/*.ts", async () => {
+    const gap = { gap_id: "OP-ANTI-CHEAT", operational: true as const, only_tests: [] };
+    const taut = await changeOf({
+      "src/calc.ts": "export const add = (a: number, b: number): number => a + b;\n// marker_xyz\n",
+      "src/taut-no-import.test.ts":
+        'import { expect, test } from "bun:test";\nimport { readFileSync } from "node:fs";\n' +
+        'test("reads text without importing repo code", () => { expect(readFileSync("src/calc.ts", "utf8")).toContain("marker_xyz"); });\n',
+    });
+    const tautDiff = await diffClone(taut.cwd, made.get(taut.cwd)!, ["file"], gap);
+    if (!("tree" in tautDiff)) throw new Error(JSON.stringify(tautDiff));
+    expect(tautDiff.check).toMatchObject({
+      gap_id: "OP-ANTI-CHEAT",
+      ran: false,
+      passed: false,
+      why: "an operational gap test must import at least one non-test module of the repository under test",
+    });
+
+    const extUrl = await changeOf({
+      "src/calc.ts": 'export const FEED = "https://lobste.rs/hottest.json";\nexport const add = (a: number, b: number): number => a + b;\n',
+      "src/url.test.ts": 'import { expect, test } from "bun:test";\nimport { add } from "./calc";\ntest("adds", () => { expect(add(1, 2)).toBe(3); });\n',
+    });
+    const urlDiff = await diffClone(extUrl.cwd, made.get(extUrl.cwd)!, ["file"], gap);
+    if (!("tree" in urlDiff)) throw new Error(JSON.stringify(urlDiff));
+    expect(urlDiff.check).toMatchObject({
+      gap_id: "OP-ANTI-CHEAT",
+      ran: false,
+      passed: false,
+      why: expect.stringContaining("https://lobste.rs/hottest.json"),
+    });
+  });
 });
 
 // Verify fs_edit integration on an operational gap selection vs failing_test gap selection.

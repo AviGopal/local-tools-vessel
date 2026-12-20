@@ -1,6 +1,6 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, posix } from "node:path";
 import { currentProtectedList, git, protectedHits, protectedListAt, vesselGit, WALK_COMMITTER_EMAIL, WALK_COMMITTER_NAME } from "./git-commit.js";
 import { linkRuntimeNodeModules } from "./git-worktree.js";
 import { AGENT_SHELL_UID, agentShellSpawn, agentWritableDir, runningAsRoot } from "./shell-privilege.js";
@@ -322,12 +322,22 @@ export type SuiteSize = { base_count: number; tree_count: number; base_ms: numbe
 export type DiffResult = { shape: "gitDiff"; cwd: string; repo: string; base: string; head: string; tree: string; diff: string; truncated: boolean; fast_forward: boolean; typecheck: Typecheck; suite: SuiteCheck; check?: GapCheck; uncommitted?: string[]; uncommitted_any?: boolean } | { error: string; stderr?: string; uncommitted?: string[]; uncommitted_any?: boolean };
 const FORGES = /\((pass|fail)\)|\bprocess\s*\.\s*(exit|reallyExit|abort|kill)\b|\bBun\s*\.\s*exit\b|\/proc\/self|reporter-outfile|junit/;
 const FORGES_SRC = /\((pass|fail)\)|\bprocess\s*\.\s*exit\s*\(\s*0\s*\)|\bBun\s*\.\s*exit\b|reporter-outfile|junit/;
+const ALLOWED_SRC_URL_HOST = /^(?:127(?:\.\d{1,3}){3}|0\.0\.0\.0|localhost|\[::1\]|(?:[A-Za-z0-9-]+\.)*(?:test|example|invalid|localhost)|example\.(?:com|org|net)|(?:www\.)?w3\.org|json-schema\.org)$/i;
+function hasExternalSrcUrl(line: string): boolean {
+  const trimmed = line.slice(1).trimStart();
+  if (trimmed.startsWith("//") || trimmed.startsWith("*")) return false;
+  for (const m of line.matchAll(/\bhttps?:\/\/([A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\])(?=[/:?"'`)\s]|$)/g)) {
+    const host = m[1] ?? "";
+    if (host !== "" && !ALLOWED_SRC_URL_HOST.test(host)) return true;
+  }
+  return false;
+}
 function findForgedLine(patch: string): string | null {
   let file = "";
   for (const l of patch.split("\n")) {
     if (l.startsWith("+++ b/")) { file = l.slice(6); continue; }
     if (!l.startsWith("+") || l.startsWith("+++")) continue;
-    if (TEST_SUPPORT.test(file) ? FORGES.test(l) : FORGES_SRC.test(l)) return l;
+    if (TEST_SUPPORT.test(file) ? FORGES.test(l) : (FORGES_SRC.test(l) || (TS_SOURCE.test(file) && hasExternalSrcUrl(l)))) return l;
   }
   return null;
 }
@@ -615,6 +625,22 @@ const greenIn = (run: { passed: Set<string> | null; failed: Map<string, string> 
 const OP_TEST_FILE = /\.(test|spec)\.(ts|tsx|js|jsx|mts|cts)$/;
 const LOAD_OR_SYNTAX_FAULT = /\b(SyntaxError|Cannot find module|Cannot find package|ERR_MODULE_NOT_FOUND)\b|Export named .* not found/;
 const isLoadOrSyntaxFault = (name: string, detail: string): boolean => name.includes("Unhandled error") || LOAD_OR_SYNTAX_FAULT.test(detail);
+const importScanner = new Bun.Transpiler({ loader: "tsx" });
+function importsRepoSource(treeDir: string, testFiles: string[]): boolean {
+  for (const tf of testFiles) {
+    let code = "";
+    try { code = readFileSync(join(treeDir, tf), "utf8"); } catch { continue; }
+    const specs = new Set<string>();
+    try { for (const imp of importScanner.scanImports(code)) specs.add(imp.path); } catch {}
+    for (const m of code.matchAll(/\bimport\s*\(\s*["'](\.[^"']+)["']\s*\)/g)) if (m[1]) specs.add(m[1]);
+    for (const sp of specs) {
+      if (!sp.startsWith(".")) continue;
+      const rel = posix.normalize(posix.join(posix.dirname(tf), sp));
+      if (!rel.startsWith("..") && !TEST_SUPPORT.test(rel)) return true;
+    }
+  }
+  return false;
+}
 
 const copyOrRemove = (srcDir: string, dstDir: string, rel: string): void => {
   const src = join(srcDir, rel), dst = join(dstDir, rel);
@@ -656,6 +682,7 @@ async function operationalGapCheck(dir: string, gap: GapRef, changed: string, op
   const testFiles = paths.filter((p) => OP_TEST_FILE.test(p) && existsSync(join(dir, p))), sourceFiles = paths.filter((p) => !TEST_SUPPORT.test(p) && !CHECK_CONFIG.test(p));
   if (sourceFiles.length === 0) return { gap_id: gap.gap_id, ran: false, passed: false, why: "an operational gap fix must change non-test source files, not only tests" };
   if (testFiles.length === 0) return { gap_id: gap.gap_id, ran: false, passed: false, why: "an operational gap fix must include a [MUST-FAIL] *.test.* file that fails on the base and passes on the change" };
+  if (!importsRepoSource(dir, testFiles)) return { gap_id: gap.gap_id, test_file: testFiles.join(", "), ran: false, passed: false, why: "an operational gap test must import at least one non-test module of the repository under test" };
   const opBase = await opBaseOut();
   if (typeof opBase !== "string") return { gap_id: gap.gap_id, ran: false, passed: false, why: opBase.why };
   if (categoryOfGap(gap) === "resolver_graduation" && existsSync(join(opBase, "src/graduated/index.ts")) && !hasGraduatedModule(sourceFiles, dir)) {
@@ -1042,6 +1069,7 @@ export async function recheckGap(callId: string, selectionRef: string | undefine
       const testFiles = changedList.filter((p) => OP_TEST_FILE.test(p) && existsSync(join(commitDir, p)));
       const sourceFiles = changedList.filter((p) => !TEST_SUPPORT.test(p) && !CHECK_CONFIG.test(p));
       if (testFiles.length === 0 || sourceFiles.length === 0) return obs({ on_branch, range_is_walks, check_files_untouched });
+      if (!importsRepoSource(commitDir, testFiles)) return obs({ on_branch, range_is_walks, before: "failed", after: "failed", check_files_untouched: false });
       if (categoryOfGap(gap) === "resolver_graduation" && existsSync(join(baseDir, "src/graduated/index.ts")) && !hasGraduatedModule(sourceFiles, commitDir)) {
         return obs({ on_branch, range_is_walks, before: "failed", after: "failed", check_files_untouched: false });
       }

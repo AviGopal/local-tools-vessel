@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { describe, expect, test } from "bun:test"
-import { existsSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { posteriorDriftCheck } from "../src/posterior-drift"
 import { traceCompile } from "../src/trace-compile"
@@ -13,7 +13,7 @@ const ts = (n: number) => new Date(1_700_000_000_000 + n * 1000).toISOString()
 
 type WalRow = Record<string, unknown> & { id: string; seq: number; t: string; shape: string; role: string; writer: string }
 
-describe.skipIf(!hasAllVessels || process.env.SUBSTRATE_CROSS_VESSEL_GATE !== "1")("unmocked 5-vessel cross-contract gates", () => {
+describe.skipIf(!hasAllVessels)("unmocked 5-vessel cross-contract gates", () => {
   for (const [k, v] of Object.entries({
     WALK_VESSEL_ID: "walk-vessel",
     WALK_ENDPOINT: "http://127.0.0.1:1",
@@ -28,7 +28,47 @@ describe.skipIf(!hasAllVessels || process.env.SUBSTRATE_CROSS_VESSEL_GATE !== "1
     HORIZON_VESSEL_ID: "horizon-vessel",
   })) process.env[k] ??= v
 
-  test("[MUST-FAIL] Gate 1: horizon abstain -> records standing.counted:false -> walk $0 park -> posteriorDriftCheck opens 0 gaps & closes stale uncounted gap, while counted r=0 opens & closes provider_utility", async () => {
+  test("[MUST-FAIL] Gate 0: hard LOC ceilings, Walk Trio budget, and zero domain/prosthetic/external-URL cheats across 5 vessels", () => {
+    const ceilings: Record<string, number> = {
+      "records-vessel": 2615,
+      "walk-vessel": 1618,
+      "described-shape-vessel": 1170,
+      "horizon-vessel": 2015,
+    }
+    const bannedTokens = [
+      "READABLE_KEYS", "GRAD_SHAPE_RE", "matchedGradShape", "diffShapesByTree",
+      "STATEFUL_CALL_SHAPES", "prior_episode_steps", "episode_requests", "cut_tails",
+      "stripViewObj", "compactViewState", "EXPLORATORY_CALLS", "EXPLORATORY_SHAPES",
+    ]
+    const allowedHost = /^(?:127(?:\.\d{1,3}){3}|0\.0\.0\.0|localhost|\[::1\]|(?:[A-Za-z0-9-]+\.)*(?:test|example|invalid|localhost)|example\.(?:com|org|net)|(?:www\.)?w3\.org|json-schema\.org)$/i
+    const locByRepo: Record<string, number> = {}
+    for (const v of VESSELS) {
+      const srcDir = join(REPOS_ROOT, v, "src")
+      let loc = 0
+      for (const f of readdirSync(srcDir)) {
+        if (!f.endsWith(".ts") || /\.(test|spec)\.ts$/.test(f)) continue
+        const text = readFileSync(join(srcDir, f), "utf8")
+        loc += text.split("\n").length - (text.endsWith("\n") ? 1 : 0)
+        for (const tok of bannedTokens) {
+          expect(text.includes(tok)).toBe(false)
+        }
+        for (const line of text.split("\n")) {
+          const t = line.trimStart()
+          if (t.startsWith("//") || t.startsWith("*")) continue
+          for (const m of line.matchAll(/\bhttps?:\/\/([A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\])(?=[/:?"'`)\s]|$)/g)) {
+            const host = m[1] ?? ""
+            expect(allowedHost.test(host) || (v === "local-tools-vessel" && host === "openrouter.ai")).toBe(true)
+          }
+        }
+      }
+      locByRepo[v] = loc
+      if (v in ceilings) expect(loc).toBeLessThanOrEqual(ceilings[v]!)
+    }
+    const walkTrioLoc = locByRepo["records-vessel"]! + locByRepo["walk-vessel"]! + locByRepo["described-shape-vessel"]!
+    expect(walkTrioLoc).toBeLessThanOrEqual(5390)
+  })
+
+  test("[MUST-FAIL] Gate 1: horizon abstain -> records standing.counted:false -> walk $0 run/wait-for quiescence -> posteriorDriftCheck opens 0 gaps & closes stale uncounted gap, while counted r=0 opens & closes provider_utility", async () => {
     const { grades, gapObservations, foldFrom } = await import(join(REPOS_ROOT, "records-vessel/src/fold.ts"))
     const { boundShapes, lastObservedDigests, lastEmittedDigests, lastObservedData, observedTargets } = await import(join(REPOS_ROOT, "horizon-vessel/src/bind.ts")).then(async (b) => ({
       ...b,
@@ -36,6 +76,7 @@ describe.skipIf(!hasAllVessels || process.env.SUBSTRATE_CROSS_VESSEL_GATE !== "1
     }))
     const { runWatch } = await import(join(REPOS_ROOT, "horizon-vessel/src/watch.ts"))
     const { applicable } = await import(join(REPOS_ROOT, "walk-vessel/src/applicable.ts"))
+    const { choices, choose } = await import(join(REPOS_ROOT, "walk-vessel/src/loop.ts"))
 
     const origFetch = globalThis.fetch
     let seq = 1
@@ -115,21 +156,26 @@ describe.skipIf(!hasAllVessels || process.env.SUBSTRATE_CROSS_VESSEL_GATE !== "1
     try {
       // Poll 1: baseline
       await runWatch({ type: "target_watch", write: true })
-      // Poll 2..5: 4 passive world deltas handled by $0 conceptStored sink -> superseded passively -> abstain: true
+      // Poll 2..5: 4 passive world deltas handled by $0 run/<tpl> conceptStored sink -> detRunSettled offers 0 produce/* -> superseded passively -> abstain: true
       for (let k = 0; k < 4; k++) {
         feedVersion++
         await runWatch({ type: "target_watch", write: true })
         const latestWc = wal.filter((r) => r.shape === "world_changed" && r.bound_shape === "hz_gate1_feed").at(-1)!
-        const sel = append({ shape: "selection", arm: "treated", root: latestWc.id, a: "call/hz_gate1_ingestor", cell: "call/hz_gate1_ingestor|det", input_refs: [latestWc.id] }, "walk-vessel", "walk")
-        append({ shape: "hop", phase: "ended", kind: "call", root: latestWc.id, selection_ref: sel.id, call_id: `cg1-${k}`, pointer_type: "hz_gate1_ingestor", output: { shape: "conceptStored", concept_id: `concept_g1_${k}` }, input_refs: [latestWc.id] }, "walk-vessel", "walk")
+        const sel = append({ shape: "selection", arm: "treated", root: latestWc.id, a: "run/tpl-g1-ingest", cell: "run/tpl-g1-ingest|det", input_refs: [latestWc.id] }, "walk-vessel", "walk")
+        append({ shape: "hop", phase: "ended", kind: "run", root: latestWc.id, selection_ref: sel.id, call_id: `cg1-${k}`, pointer_type: "hz_gate1_ingestor", output: { shape: "conceptStored", concept_id: `concept_g1_${k}` }, input_refs: [latestWc.id] }, "walk-vessel", "walk")
         append({ shape: "conceptStored", root: latestWc.id, selection_ref: sel.id, call_id: `cg1-${k}`, concept_id: `concept_g1_${k}`, input_refs: [latestWc.id] }, "walk-vessel", "walk")
-        // Verify walk-vessel parks at $0 (0 produce/request, 0 produce/answer)
+        // Verify walk-vessel settles at $0 after completed run/<tpl> (0 produce/request, 0 produce/answer)
         const cands = await applicable(wal as any, [], Date.now(), { root: latestWc.id }) as Array<{ id: string }>
         expect(cands.some((c) => c.id.startsWith("produce/request") || c.id.startsWith("produce/answer"))).toBe(false)
       }
-      // One more delta to supersede the 4th ask
+      // One more delta to supersede the 4th ask, and verify $0 wait-for beats collapsed paid produce/* on unawaited detector feeds
       feedVersion++
       await runWatch({ type: "target_watch", write: true })
+      const noiseWc = wal.filter((r) => r.shape === "world_changed" && r.bound_shape === "hz_gate1_feed").at(-1)!
+      const optsNoise = await choices(wal.filter((r) => r.role === "owner") as any, [{ root: noiseWc as any, rows: [noiseWc as any], awaits: true }], Date.now())
+      expect(optsNoise.some((o: any) => o.cand.kind === "wait-for")).toBe(true)
+      const collapsedPosts = optsNoise.map((o: any) => o.cand.kind === "wait-for" ? { alpha: 1, beta: 1, usd: 0 } : { alpha: 1, beta: 6, usd: 0.005 })
+      expect(optsNoise[choose(7, optsNoise, collapsedPosts)]!.cand.kind).toBe("wait-for")
 
       const abstainOuts = wal.filter((r) => r.shape === "outcome" && r.abstain === true)
       expect(abstainOuts.length).toBeGreaterThanOrEqual(4)
@@ -349,13 +395,16 @@ describe.skipIf(!hasAllVessels || process.env.SUBSTRATE_CROSS_VESSEL_GATE !== "1
       expect(shownConcept?.summary).toBe("Bounty eligibility finding")
       expect(String(shownConcept?.content ?? "")).toContain("reject external PRs")
 
-      const epReqs = (capturedAnswerPrompt!.episode_requests ?? []) as Array<Record<string, unknown>>
-      expect(epReqs.length).toBeGreaterThanOrEqual(1)
-      expect(epReqs[0]?.call).toBe("concept_write")
-      expect(String(epReqs[0]?.why ?? "")).toContain("rejects external PRs")
-
-      const cutTails = (capturedAnswerPrompt!.cut_tails ?? []) as Array<{ shape: string; tail: string; omitted_keys?: string[] }>
-      expect(cutTails.some((t) => t.shape === "targetDescriptor" && t.tail.includes("EXTERNAL_PRS_DISALLOWED") && (t.omitted_keys ?? []).includes("tail_policy_flag"))).toBe(true)
+      // Deleted prompt prosthetics stay absent while written answer records strictly causal input_refs (excluding uncited targetDescriptor)
+      expect(capturedAnswerPrompt!.episode_requests).toBeUndefined()
+      expect(capturedAnswerPrompt!.cut_tails).toBeUndefined()
+      expect(capturedAnswerPrompt!.prior_episode_steps).toBeUndefined()
+      const writtenAns = wal.find((r) => r.shape === "answer" && r.selection_ref === selAns.id)!
+      expect(writtenAns).toBeDefined()
+      expect(writtenAns.input_refs).toContain(personAsk.id)
+      expect(writtenAns.input_refs).toContain(stored!.id)
+      const bigDesc = wal.find((r) => r.shape === "targetDescriptor" && r.call_id === "c-big-json")!
+      expect((writtenAns.input_refs as string[]).includes(bigDesc.id)).toBe(false)
     } finally {
       globalThis.fetch = origFetch
       forgetDeclaredInputs()
@@ -499,23 +548,32 @@ describe.skipIf(!hasAllVessels || process.env.SUBSTRATE_CROSS_VESSEL_GATE !== "1
       await posteriorDriftCheck({ rows: wal, write: true }, { write: async (r) => { driftOut.push(r); return true } })
       expect(driftOut.some((r) => String(r.gap_id ?? "").startsWith("graduation:fanout:"))).toBe(false)
 
-      // Episode 2: fresh unseen batch [201, 202, 203] -> walk selects run/<tpl> at $0 (0 produce/*) and fetches 201, 202, 203
+      // Episode 2: fresh unseen batch [201, 202, 203] -> real foldFrom + choose() selects $0 run/<tpl> over paid produce/*, executes [201, 202, 203], and settles with 0 follow-up produce/*
+      const { foldFrom } = await import(join(REPOS_ROOT, "records-vessel/src/fold.ts"))
+      const { choices, choose } = await import(join(REPOS_ROOT, "walk-vessel/src/loop.ts"))
       fetchedItemIds.length = 0
       batch = [201, 202, 203]
-      append({ shape: "channel", id: "ch-g3", calls: [{ pointer: { type: "llm_completion", model: "m-g3" } }] }, "owner", "owner")
-      append({ shape: "shape_schema", target: "request", inputs: ["world_changed"], schema: { type: "object" } }, "owner", "owner")
+      const chG3 = append({ shape: "channel", id: "ch-g3", calls: [{ pointer: { type: "llm_completion", model: "m-g3" } }] }, "owner", "owner")
+      const reqSchG3 = append({ shape: "shape_schema", target: "request", inputs: ["world_changed"], schema: { type: "object" } }, "owner", "owner")
+      const sPaidHist = append({ shape: "selection", arm: "treated", root: w1.id, a: `produce/request/${chG3.id}`, cell: `produce/request/${chG3.id}|world_changed,bound:hz_g3_items,asker:detector` }, "walk-vessel", "walk")
+      append({ shape: "request", selection_ref: sPaidHist.id, call_id: "c-paid-g3", spend: { model: "m-g3", cost_usd: 0.005 }, input_refs: [w1.id] }, "described", "described")
       const w2 = append({ shape: "world_changed", bound_shape: "hz_g3_items", observed: [201, 202, 203] }, "horizon-vessel", "detector")
 
       forgetDeclaredInputs()
-      await shapeAnswers()
-      const cands2 = await applicable(wal as any, [], Date.now(), { root: w2.id }) as Array<{ id: string }>
-      expect(cands2.some((c) => c.id.startsWith("produce/"))).toBe(false)
-      const runCand = cands2.find((c) => c.id === `run/${tplRow!.id}`)
-      expect(runCand).toBeDefined()
+      const ansMap = await shapeAnswers()
+      const opts2 = await choices([chG3, reqSchG3, tplRow!] as any, [{ root: w2 as any, rows: [w2 as any], awaits: true }], Date.now(), ansMap)
+      const head2 = wal.at(-1)!.seq
+      const posts2 = foldFrom(wal as any, opts2.map((o: any) => o.cell), head2, head2, { psi: true })
+      const pickedIdx = choose(1, opts2, posts2)
+      expect(opts2[pickedIdx]!.cand.id).toBe(`run/${tplRow!.id}`)
+      expect(posts2[pickedIdx]!.usd).toBe(0)
+      const runCand = opts2[pickedIdx]!.cand
 
-      const selRun = append({ shape: "selection", arm: "treated", root: w2.id, a: runCand!.id, input_refs: [w2.id] }, "walk-vessel", "walk")
-      await execute(runCand!, selRun as any, wal.map((r) => r.id))
+      const selRun = append({ shape: "selection", arm: "treated", root: w2.id, a: runCand.id, input_refs: [w2.id] }, "walk-vessel", "walk")
+      await execute(runCand, selRun as any, wal.map((r) => r.id))
       expect(fetchedItemIds).toEqual([201, 202, 203])
+      const postRunCands = await applicable(wal as any, [], Date.now(), { root: w2.id }) as Array<{ id: string }>
+      expect(postRunCands.some((c) => c.id.startsWith("produce/"))).toBe(false)
     } finally {
       globalThis.fetch = origFetch
       apiSrv.stop(true)

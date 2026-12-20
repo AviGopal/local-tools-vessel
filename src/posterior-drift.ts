@@ -13,10 +13,8 @@ const RESERVED_OPEN_TARGETS = new Set<string>([
   "record_summary", "record_wait", "record_wait_exact", "record_write", "channel", "shape_schema",
   "shape_description", "arm", "prior", "requires", "credits", "repository", "rhythm", "failure_rule",
   "infra_window", "hold_fact", "wait_bound", "stall_rule", "suite_bound", "land_verdict",
-  "attempt_explanation", "change_wanted", "interpolate", "produce", "llm_completion", "llmModelPolicy",
-  "llmModelPolicy_write", "shapeDescriptions", "shapeProducers", "vesselCapability", "vesselEndpoint",
-  "vesselHealth", "vesselList", "vesselRegistry", "conceptSearch", "capabilityObservation", "surface_watch",
-  "target_watch", "target_probe", "uiView_write", "recordReadResult", "recordSummary", "posteriorResult",
+  "interpolate", "produce", "llm_completion", "shapeDescriptions", "shapeProducers", "vesselCapability",
+  "vesselEndpoint", "vesselHealth", "vesselList", "vesselRegistry", "recordReadResult", "recordSummary", "posteriorResult",
   ...Object.keys(SHAPE_INPUTS), ...Object.values(SHAPE_ANSWERS),
 ])
 const NON_PROJECTABLE_INPUTS = new Set<string>([...RESERVED_OPEN_TARGETS, "cwd", "event_ref", "string", "number", "integer", "boolean", "object", "array", "null", "undefined", "pool", "repo", "evidence_refs", "commit_message"].filter((x) => x !== "world_changed"))
