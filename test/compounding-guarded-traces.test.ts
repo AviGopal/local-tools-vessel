@@ -118,4 +118,65 @@ describe("Compounding guarded trace compilation & live WAL seam regressions", ()
     const macro1 = tpls1.find((t) => t.calls.length === 2 && t.calls[0]!.shape === "activity_template" && t.calls[0]!.pointer.template_ref === macro0Id && t.calls[1]!.shape === "verify_view")
     expect(macro1).toBeDefined()
   })
+
+  test("[MUST-FAIL] specializes unselective multi-step walk templates with sig.where + supersedes while preserving selective parameterized templates idempotently", async () => {
+    const written: Array<Record<string, unknown>> = []
+    let seq = 1
+    const pool: TraceRow[] = [
+      mk("cred-1", seq++, "credits", "owner", { target: "activity_template", offer_at: 2 }),
+      mk("sel-tc", seq++, "selection", "walk", { a: "call/trace_compile", writer: "walk-vessel" }),
+      mk("hop-tc", seq++, "hop", "walk", { phase: "started", kind: "call", call_id: "ctc", selection_ref: "sel-tc", pointer_type: "trace_compile" }),
+      // 2 surface_perception origin gaps across distinct surface regions sharing category
+      mk("g-ui-1", seq++, "gap", "detector", { gap_id: "surface:perception:landing", status: "open", category: "surface_perception" }),
+      mk("g-ui-2", seq++, "gap", "detector", { gap_id: "surface:perception:detail", status: "open", category: "surface_perception" }),
+      // 2 unmodeled_horizon origin gaps (have selective kind + target fields)
+      mk("g-hz-1", seq++, "gap", "detector", { gap_id: "horizon:unmodeled:tcp-9478", status: "open", category: "unmodeled_horizon", kind: "tcp", target: "127.0.0.1:9478" }),
+      mk("g-hz-2", seq++, "gap", "detector", { gap_id: "horizon:unmodeled:http-8080", status: "open", category: "unmodeled_horizon", kind: "http", target: "http://127.0.0.1:8080" }),
+    ]
+    // 25 heterogeneous non-surface open gap rows
+    for (let i = 0; i < 25; i++) {
+      pool.push(mk(`g-other-${i}`, seq++, "gap", "detector", { gap_id: `drift:tpl:${i}`, status: "open", category: "posterior_drift", repo: i % 2 === 0 ? "walk-vessel" : "records-vessel", template_ref: `tpl-${i}` }))
+    }
+    // Pre-existing unselective 2-step template (zero sig.in[0] placeholders) + composite wrapper around it
+    pool.push(mk("tpl-broad-ui", seq++, "activity_template", "walk", {
+      sig: { in: ["gap"], out: ["uiViewState", "boundedShellResult"] },
+      calls: [
+        { shape: "uiViewState", pointer: { region: "landing" } },
+        { shape: "bounded_shell", pointer: { command: "grep -rn unrepresented /vessels/human-surface-vessel" } },
+      ],
+      input_refs: ["g-ui-1", "g-ui-2"],
+    }))
+    pool.push(mk("tpl-wrap-ui", seq++, "activity_template", "walk", {
+      sig: { in: ["gap"], out: ["uiViewState", "boundedShellResult", "codeReadResult"] },
+      calls: [
+        { shape: "activity_template", pointer: { template_ref: "tpl-broad-ui" } },
+        { shape: "code_read_lines", pointer: { path: "/vessels/human-surface-vessel/src/surface-watch.ts", start_line: 1, end_line: 50 } },
+      ],
+      input_refs: ["g-ui-1", "g-ui-2"],
+    }))
+    // Pre-existing selective template (binds kind + target, absent on 100% of drift gaps) -> MUST NOT be locked to category
+    pool.push(mk("tpl-selective-hz", seq++, "activity_template", "walk", {
+      sig: { in: ["gap"], out: ["targetDescriptor"] },
+      calls: [{ shape: "target_inspect", pointer: { kind: "{{ sig.in[0].kind }}", target: "{{ sig.in[0].target }}" } }],
+      input_refs: ["g-hz-1", "g-hz-2"],
+    }))
+
+    const res1 = await traceCompile({ rows: pool, selection_ref: "sel-tc" }, {
+      write: async (row) => {
+        written.push(row)
+        pool.push(mk(`tpl-new-${written.length}`, seq++, "activity_template", "walk", row))
+        return true
+      },
+    })
+    expect(res1.written).toBe(1)
+    expect(written).toHaveLength(1)
+    expect(written[0]!.supersedes).toEqual(["tpl-broad-ui"])
+    expect((written[0]!.sig as { where?: unknown }).where).toEqual([{ category: "surface_perception" }])
+
+    // Second tick on updated pool is 100% idempotent (0 writes, wrapper skipped, selective template untouched)
+    const res2 = await traceCompile({ rows: pool, selection_ref: "sel-tc" }, {
+      write: async (row) => { written.push(row); return true },
+    })
+    expect(res2.written).toBe(0)
+  })
 })

@@ -128,7 +128,6 @@ export const findVilleGuard = (
   const negLeaves = negRows.map((r) => new Map(scalarLeaves(r)))
   const candPaths = new Set<string>()
   for (const m of posLeaves) for (const k of m.keys()) candPaths.add(k)
-  for (const m of negLeaves) for (const k of m.keys()) candPaths.add(k)
   const M = candPaths.size
   if (M === 0) return undefined
   const thresh = Math.log(20 * M)
@@ -168,6 +167,50 @@ const standingOutcomesOf = (pool: TraceRow[]): { standing: Map<string, TraceRow>
   }
   return { standing, rejectedIds, standingOutcomeIds }
 }
+const propagateDeadTemplates = (pool: TraceRow[], dead: Set<string>): void => {
+  for (let chg = true; chg;) {
+    chg = false
+    for (const r of pool) {
+      if (r.shape === "activity_template" && !dead.has(r.id) && Array.isArray(r.calls) && r.calls.some((c) => (c as { shape?: unknown })?.shape === "activity_template" && dead.has(String((c as { pointer?: { template_ref?: unknown } })?.pointer?.template_ref ?? "")))) {
+        dead.add(r.id); chg = true
+      }
+    }
+  }
+}
+const deadTemplateIdsOf = (pool: TraceRow[], byId: Map<string, TraceRow>): Set<string> => {
+  const supIds = new Set<string>()
+  for (const r of pool) if (r.shape === "activity_template" && r.retired !== true) for (const s of [r.supersedes ?? []].flat()) if (typeof s === "string" && s.trim() !== "") supIds.add(s.trim())
+  const supKeys = new Set<string>()
+  for (const id of supIds) { const old = byId.get(id); if (old?.shape === "activity_template" && old.sig !== undefined && Array.isArray(old.calls)) supKeys.add(canonicalKey(old.sig, old.calls)) }
+  const dead = new Set<string>()
+  for (const r of pool) if (r.shape === "activity_template" && (r.retired === true || supIds.has(r.id) || (r.sig !== undefined && Array.isArray(r.calls) && supKeys.has(canonicalKey(r.sig, r.calls))))) dead.add(r.id)
+  propagateDeadTemplates(pool, dead)
+  return dead
+}
+const slotBoundPaths = (calls: unknown[], slotIdx: number, byId: Map<string, TraceRow>, seen = new Set<string>()): string[] => {
+  const out = new Set<string>(), re = new RegExp(`\\{\\{\\s*sig\\.in(?:\\[${slotIdx}\\]|\\.${slotIdx})\\.([A-Za-z0-9_.[\\]-]+?)\\s*\\}\\}`, "g")
+  const scanStr = (s: string): void => { for (const m of s.matchAll(re)) if (m[1]) out.add(m[1].replace(/\[(\d+)\]/g, ".$1")) }
+  const walkVal = (v: unknown): void => { if (typeof v === "string") scanStr(v); else if (Array.isArray(v)) v.forEach(walkVal); else if (typeof v === "object" && v !== null) Object.values(v).forEach(walkVal) }
+  for (const raw of calls) {
+    const c = raw as { shape?: unknown; pointer?: Record<string, unknown>; for_each?: { over?: unknown } } | undefined
+    if (c?.shape === "activity_template" && typeof c.pointer?.template_ref === "string") {
+      const ref = c.pointer.template_ref
+      if (!seen.has(ref) && byId.has(ref)) for (const p of slotBoundPaths((byId.get(ref)!.calls as unknown[]) ?? [], slotIdx, byId, new Set([...seen, ref]))) out.add(p)
+    } else {
+      walkVal(c?.pointer)
+      if (typeof c?.for_each?.over === "string") scanStr(`{{ ${c.for_each.over} }}`)
+    }
+  }
+  return [...out]
+}
+const hasBoundPath = (obj: Record<string, unknown>, path: string): boolean => {
+  let cur: unknown = obj
+  for (const seg of path.split(".")) {
+    if (cur === null || cur === undefined || typeof cur !== "object") return false
+    cur = Array.isArray(cur) ? cur[Number(seg)] : (cur as Record<string, unknown>)[seg]
+  }
+  return cur !== undefined && cur !== null && cur !== ""
+}
 const poolIndexOf = (pool: TraceRow[]): PoolIndex => {
   const hit = poolIdxCache.get(pool)
   if (hit !== undefined && hit.len === pool.length) return hit
@@ -175,8 +218,9 @@ const poolIndexOf = (pool: TraceRow[]): PoolIndex => {
   const hopsBySel = new Map<string, TraceRow[]>(), reqMap = new Map<string, TraceRow>(), existingTplByKey = new Map<string, TraceRow>()
   const { rejectedIds } = standingOutcomesOf(pool)
   const selsByRef = new Map<string, TraceRow[]>(), rowsByRef = new Map<string, TraceRow[]>(), byTree = new Map<string, TraceRow[]>()
+  for (const r of pool) byId.set(r.id, r)
+  const deadTpls = deadTemplateIdsOf(pool, byId)
   for (const r of pool) {
-    byId.set(r.id, r)
     if (r.role === "walk") {
       if (r.shape === "failure" && typeof r.call_id === "string") failedCalls.add(r.call_id)
       else if (r.shape === "hop" && r.phase === "ended" && typeof r.call_id === "string") endedByCall.set(r.call_id, r)
@@ -191,7 +235,7 @@ const poolIndexOf = (pool: TraceRow[]): PoolIndex => {
       const k = `${r.for}|${r.needs}`, prev = reqMap.get(k)
       if (!prev || r.seq >= prev.seq) reqMap.set(k, r)
     }
-    if (r.shape === "activity_template" && r.retired !== true && r.sig !== undefined && Array.isArray(r.calls) && r.calls.length >= 1) {
+    if (r.shape === "activity_template" && !deadTpls.has(r.id) && r.sig !== undefined && Array.isArray(r.calls) && r.calls.length >= 1) {
       existingTplByKey.set(canonicalKey(r.sig, r.calls), r)
     }
     if (typeof r.tree === "string" && !isVerdictRow(r)) pushIdx(byTree, r.tree, r)
@@ -881,6 +925,8 @@ export const traceCompile = async (pointer: Record<string, unknown>, deps: { wri
     if (!rootId) {
       const missingSelectionRoots = [...new Set([...rowsMap.values()].filter((r) => r.shape === "selection" && typeof r.root === "string").map((r) => String(r.root)).filter((id) => id !== "" && !rowsMap.has(id)))]
       if (missingSelectionRoots.length > 0) addBatch([await readRows({ ids: missingSelectionRoots.slice(0, 100) })])
+      const missingTplRoots = [...new Set([...rowsMap.values()].filter((r) => r.shape === "activity_template" && r.role === "walk" && r.retired !== true && (r.sig as { where?: unknown } | undefined)?.where === undefined).flatMap((r) => [r.input_refs ?? []].flat().map(String)).filter((id) => id !== "" && !rowsMap.has(id)))]
+      if (missingTplRoots.length > 0) addBatch([await readRows({ ids: missingTplRoots.slice(0, 200) })])
       const judgedIds = [...new Set([...rowsMap.values()].filter((r) => r.shape === "outcome" && Number(r.r) > 0).flatMap((r) => [...(typeof r.event_ref === "string" && r.event_ref !== "" ? [r.event_ref] : []), ...[r.input_refs ?? []].flat().map(String)]).filter((id) => id !== "" && !rowsMap.has(id)))]
       if (judgedIds.length > 0) { const jRows = await readRows({ ids: judgedIds.slice(0, 200) }); addBatch([jRows]); const askIds = [...new Set((Array.isArray(jRows) ? jRows : []).flatMap((r) => [...(typeof r.root === "string" ? [r.root] : []), ...[r.input_refs ?? []].flat().map(String)]).filter((id) => id !== "" && !rowsMap.has(id)))]; if (askIds.length > 0) addBatch([await readRows({ ids: askIds.slice(0, 200) })]) }
       const detRefIds = [...new Set([...rowsMap.values()].filter((r) => r.role === "detector" && r.shape !== "outcome" && Number(r.r) === 1).flatMap((r) => [r.input_refs].flat().map(String)).filter((id) => !rowsMap.has(id)))]
@@ -1010,30 +1056,81 @@ export const traceCompile = async (pointer: Record<string, unknown>, deps: { wri
     }
   }
 
-  // Synthesize 1-step guarded templates (sig.where) when sibling 1-step actions share an input shape
-  const guardedSingles: Array<{ tpl: CompiledTemplate; keys: Set<string>; roots: string[]; occs: GroupOcc[] }> = []
-  const singlesByIn = new Map<string, Array<{ key: string; g: { tpl: CompiledTemplate; keys: Set<string>; roots: string[]; occs: GroupOcc[] } }>>()
-  for (const [k, g] of eligible) {
-    if (g.tpl.calls.length !== 1 || g.tpl.sig.in.length === 0 || g.tpl.sig.where !== undefined) continue
-    const inKey = JSON.stringify(g.tpl.sig.in)
-    singlesByIn.set(inKey, [...(singlesByIn.get(inKey) ?? []), { key: k, g }])
+  // Synthesize guarded templates (sig.where) for competing siblings (1+ steps) and unselective-parameter templates, superseding unguarded predecessors
+  type ReadyGroup = { tpl: CompiledTemplate; keys: Set<string>; roots: string[]; occs: GroupOcc[]; supersedes?: string[] }
+  const guardedByWhere: ReadyGroup[] = []
+  const deadTpls = deadTemplateIdsOf(pool, pIdx.byId)
+  const unguardedActiveByKey = new Map<string, TraceRow>()
+  for (const r of [...pool].sort((a, b) => a.seq - b.seq)) {
+    if (r.shape === "activity_template" && !deadTpls.has(r.id) && r.sig !== undefined && (r.sig as { where?: unknown }).where === undefined && Array.isArray(r.calls) && r.calls.length >= 1) {
+      unguardedActiveByKey.set(canonicalKey(r.sig, r.calls), r)
+    }
   }
-  for (const list of singlesByIn.values()) {
-    if (list.length < 2) continue
+  const retireUnguardedKey = (uk: string): void => {
+    for (const r of pool) if (r.shape === "activity_template" && r.sig !== undefined && Array.isArray(r.calls) && canonicalKey(r.sig, r.calls) === uk) deadTpls.add(r.id)
+    propagateDeadTemplates(pool, deadTpls)
+  }
+  const groupsByIn = new Map<string, Array<{ key: string; g: { tpl: CompiledTemplate; keys: Set<string>; roots: string[]; occs: GroupOcc[] } }>>()
+  for (const [k, g] of eligible) {
+    if (coveredByBranch.has(k) || g.tpl.calls.length < 1 || g.tpl.sig.in.length === 0 || g.tpl.sig.where !== undefined) continue
+    const inKey = JSON.stringify(g.tpl.sig.in)
+    groupsByIn.set(inKey, [...(groupsByIn.get(inKey) ?? []), { key: k, g }])
+  }
+  for (const list of groupsByIn.values()) {
     for (const item of list) {
       const others = list.filter((x) => x.key !== item.key)
+      const posIds = new Set(item.g.roots)
       for (let slotIdx = 0; slotIdx < item.g.tpl.sig.in.length; slotIdx++) {
+        const inShape = item.g.tpl.sig.in[slotIdx]!
         const posRows = item.g.occs.map((o) => o.slotRows?.[slotIdx]).filter((x): x is Record<string, unknown> => x !== undefined)
-        const negRows = others.flatMap((o) => o.g.occs.map((oc) => oc.slotRows?.[slotIdx])).filter((x): x is Record<string, unknown> => x !== undefined)
+        const sibNegRows = others.flatMap((o) => o.g.occs.map((oc) => oc.slotRows?.[slotIdx])).filter((x): x is Record<string, unknown> => x !== undefined)
+        const poolNegRows = pool.filter((r) => r.shape === inShape && (inShape !== "gap" || r.status === "open") && !posIds.has(r.id))
+        const bPaths = slotBoundPaths(item.g.tpl.calls, slotIdx, pIdx.byId)
+        const unselective = poolNegRows.length >= 5 && (bPaths.length === 0 || poolNegRows.filter((r) => bPaths.every((p) => hasBoundPath(r, p))).length / poolNegRows.length >= 0.9)
+        const negRows = sibNegRows.length > 0 ? sibNegRows : unselective ? poolNegRows : []
+        if (negRows.length === 0) continue
         const guard = findVilleGuard(posRows, negRows)
         if (guard) {
           const where = item.g.tpl.sig.in.map((_, idx) => (idx === slotIdx ? guard : null))
           const gTpl: CompiledTemplate = { sig: { ...item.g.tpl.sig, where }, calls: item.g.tpl.calls }
           const gk = canonicalKey(gTpl.sig, gTpl.calls)
           coveredByBranch.add(item.key)
-          if (!existing.has(gk)) guardedSingles.push({ tpl: gTpl, keys: item.g.keys, roots: item.g.roots, occs: item.g.occs })
+          const oldUnguarded = unguardedActiveByKey.get(item.key)
+          if (oldUnguarded) retireUnguardedKey(item.key)
+          if (!existing.has(gk)) {
+            guardedByWhere.push({ tpl: gTpl, keys: item.g.keys, roots: item.g.roots, occs: item.g.occs, ...(oldUnguarded ? { supersedes: [oldUnguarded.id] } : {}) })
+            existing.add(gk)
+          }
           break
         }
+      }
+    }
+  }
+  for (const [uk, t] of unguardedActiveByKey) {
+    if (t.role !== "walk" || deadTpls.has(t.id)) continue
+    const sigIn = Array.isArray((t.sig as { in?: unknown })?.in) ? ((t.sig as { in: unknown[] }).in).map(String) : []
+    const sigOut = Array.isArray((t.sig as { out?: unknown })?.out) ? ((t.sig as { out: unknown[] }).out).map(String) : []
+    for (let slotIdx = 0; slotIdx < sigIn.length; slotIdx++) {
+      const inShape = sigIn[slotIdx]!
+      const posIds = new Set([t.input_refs ?? []].flat().map(String).filter(Boolean))
+      const posRows = [...posIds].map((id) => pIdx.byId.get(id)).filter((r): r is TraceRow => r !== undefined && r.shape === inShape)
+      if (posRows.length < 2) continue
+      const negRows = pool.filter((r) => r.shape === inShape && (inShape !== "gap" || r.status === "open") && !posIds.has(r.id))
+      if (negRows.length < 5) continue
+      const bPaths = slotBoundPaths(t.calls as unknown[], slotIdx, pIdx.byId)
+      const matchFrac = bPaths.length === 0 ? 1 : negRows.filter((r) => bPaths.every((p) => hasBoundPath(r, p))).length / negRows.length
+      if (matchFrac < 0.9) continue
+      const guard = findVilleGuard(posRows, negRows)
+      if (guard) {
+        const where = sigIn.map((_, idx) => (idx === slotIdx ? guard : null))
+        const gTpl: CompiledTemplate = { sig: { in: sigIn, out: sigOut, where }, calls: t.calls as CompiledTemplate["calls"] }
+        const gk = canonicalKey(gTpl.sig, gTpl.calls)
+        retireUnguardedKey(uk)
+        if (!existing.has(gk)) {
+          guardedByWhere.push({ tpl: gTpl, keys: new Set(posRows.map((r) => r.id)), roots: posRows.map((r) => r.id), occs: [], supersedes: [t.id] })
+          existing.add(gk)
+        }
+        break
       }
     }
   }
@@ -1055,9 +1152,9 @@ export const traceCompile = async (pointer: Record<string, unknown>, deps: { wri
           ),
       ),
     )
-  const ready = [
+  const ready: ReadyGroup[] = [
     ...branchReady,
-    ...guardedSingles,
+    ...guardedByWhere,
     ...eligible
       .filter(([k, g]) => !coveredByBranch.has(k) && !existing.has(k) && !isStrictlyCovered(k, g.occs))
       .map(([, g]) => g),
@@ -1065,6 +1162,6 @@ export const traceCompile = async (pointer: Record<string, unknown>, deps: { wri
   const activeSel = pool.filter((r) => r.shape === "hop" && r.phase === "started" && r.pointer_type === "trace_compile" && typeof r.selection_ref === "string").sort((a, b) => a.seq - b.seq).at(-1)?.selection_ref
   const selRef = typeof pointer.selection_ref === "string" && pointer.selection_ref !== "" ? pointer.selection_ref : typeof activeSel === "string" ? activeSel : undefined, selWriter = String(pool.find((r) => r.id === selRef)?.writer ?? "walk-vessel")
   let written = 0
-  if (pointer.write !== false && selRef !== undefined) for (const g of ready) if (await writeFn({ shape: "activity_template", sig: g.tpl.sig, calls: g.tpl.calls, selection_ref: selRef, root: g.roots[0], input_refs: [...new Set(g.roots)] }, selWriter, "walk")) written++
+  if (pointer.write !== false && selRef !== undefined) for (const g of ready) if (await writeFn({ shape: "activity_template", sig: g.tpl.sig, calls: g.tpl.calls, ...(g.supersedes && g.supersedes.length > 0 ? { supersedes: g.supersedes } : {}), selection_ref: selRef, root: g.roots[0], input_refs: [...new Set(g.roots)] }, selWriter, "walk")) written++
   return { shape: "traceCompileResult", ok: true, templates: ready.map((g) => g.tpl), written }
 }
