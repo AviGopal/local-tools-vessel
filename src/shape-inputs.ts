@@ -24,7 +24,7 @@ export const WRITE_IN_CLONE = "write in the clone git_worktree made for this cha
 const WRITE_PATH = { type: "string", minLength: 1, description: `The file to change. ${WRITE_IN_CLONE[0].toUpperCase()}${WRITE_IN_CLONE.slice(1)}.` }
 const LINE = { type: "integer", minimum: 1 }
 const object = (required: string[], properties: Record<string, unknown>, extra: Record<string, unknown> = {}): Schema => ({ type: "object", ...extra, required, properties })
-const REPO_SCOPE = [{ shape: "gap" }, { role: "person" }, { role: "owner" }]
+const REPO_SCOPE = [{ shape: "gap" }, { role: "person" }, { role: "operator" }, { role: "owner" }]
 const CLONE_OR_REPO_SCOPE = [{ shape: "gitWorktree" }, ...REPO_SCOPE]
 const DIFF_SCOPE = [{ shape: "gitCommitResult" }, ...CLONE_OR_REPO_SCOPE]
 const RHYTHM_SCOPE = [{ shape: "arm" }, { shape: "gap" }, { role: "owner" }]

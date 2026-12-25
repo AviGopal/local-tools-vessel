@@ -831,8 +831,9 @@ export const closedEpisodes = (pool: TraceRow[]): Map<string, string> => {
       if (first !== undefined) {
         const ek = `gap:${gid}:${first}`, opens = epOpens.get(ek) ?? [], openFirstSeq = opens[0]?.seq ?? Infinity
         const cr = typeof r.closed_reason === "string" ? r.closed_reason : ""
+        const passiveClose = cr === "operational_episode_reset" || cr === "tool_retired" || cr.startsWith("retired_") || cr.includes("abandoned") || cr.startsWith("no failure of this class for ")
         const hadWalk = opens.some((o) => (pIdx.selsByRef.get(o.id) ?? []).some((s) => s.seq > openFirstSeq && s.seq < r.seq))
-        if (r.status === "closed" && hadWalk && cr !== "operational_episode_reset" && !cr.startsWith("retired_")) {
+        if (r.status === "closed" && hadWalk && !passiveClose) {
           // Recorded provisionally; pruned below if this gap_id later reopened
           for (const g of opens) out.set(g.id, ek)
         }
