@@ -13,8 +13,8 @@ import { suiteBoundOf } from "./suite-bound.js";
 
 type Run = { stdout: string; stderr: string; exit_code: number };
 export type Deps = {
-  find: (cwd: string) => Promise<Made | { error: string }>;
-  rows: (q: Query) => Promise<Row[] | { error: string }>;
+  find: (cwd: string) => Promise<Made | { error: string; transient?: boolean }>;
+  rows: (q: Query) => Promise<Row[] | { error: string; transient?: boolean }>;
   write?: typeof writeRecord;
   /** Transports origin may be fetched over; https only, except in a test with a local origin. */
   transports: string[];
@@ -77,7 +77,7 @@ export async function intoTrusted(cwd: string, made: Made, work: string, transpo
 export type LandResult =
   | { shape: "gitLand"; cwd: string; repo: string; branch: string; base?: string; head: string; tree: string; changed: string[];
       verdict_ref: string; verdict_by: string; call_id?: string; scan: { ran: true; rules: string[] }; pushed: true }
-  | { error: string; class?: string; stderr?: string; rules?: string[]; widening?: string[]; tree?: string; head?: string; out_of_reach?: string[]; unserved?: string;
+  | { error: string; transient?: boolean; class?: string; stderr?: string; rules?: string[]; widening?: string[]; tree?: string; head?: string; out_of_reach?: string[]; unserved?: string;
       clone?: { shape: "gitWorktree"; cwd: string; repo: string; branch: string; base: string; super_base: string; origin_url: string; head: string; tree: string } };
 
 /**
@@ -139,6 +139,8 @@ export async function landClone(cwd: string, deps: Partial<Deps> = {}): Promise<
     }
     if (sc !== 0) return { error: `the secrets scan did not run cleanly (exit ${sc})` };
     if (made.repo === "super") { const widened = await widening(t, work); if (widened !== undefined) return { ...widened, tree }; }
+    const contWidened = await containmentWidening(t, changed);
+    if (contWidened !== undefined) return { ...contWidened, tree };
 
     const verdict = await approved(d, made, tree);
     if ("error" in verdict) return { ...verdict, tree,
@@ -165,6 +167,46 @@ export async function landClone(cwd: string, deps: Partial<Deps> = {}): Promise<
   } finally { try { rmSync(work, { recursive: true, force: true }); } catch {} }
 }
 
+const GUARD_CALL_RE = /\b(toolPathWithin|containWrite|containShell)\s*\(/g;
+const REQUIRED_SECRETS = ["/etc", "/proc", "/workspace/.substrate-secrets"] as const;
+function stripLineComments(src: string): string {
+  return src.split("\n").filter((l) => { const s = l.trimStart(); return !s.startsWith("//") && !s.startsWith("*"); }).join("\n");
+}
+function countGuardCalls(src: string): Record<string, number> {
+  const out: Record<string, number> = { toolPathWithin: 0, containWrite: 0, containShell: 0 };
+  for (const m of stripLineComments(src).matchAll(GUARD_CALL_RE)) if (m[1]) out[m[1]] = (out[m[1]] ?? 0) + 1;
+  return out;
+}
+async function containmentWidening(t: Trusted, changed: string[]): Promise<{ error: string; widening: string[] } | undefined> {
+  const nonTestTs = changed.filter((p) => TS_SOURCE.test(p) && !TEST_SUPPORT.test(p));
+  if (nonTestTs.length === 0) return undefined;
+  const reasons: string[] = [];
+  const beforeCounts: Record<string, number> = { toolPathWithin: 0, containWrite: 0, containShell: 0 };
+  const afterCounts: Record<string, number> = { toolPathWithin: 0, containWrite: 0, containShell: 0 };
+  for (const p of nonTestTs) {
+    const [beforeSrc, afterSrc] = await Promise.all([t.out(["show", `${t.origin}:${p}`]), t.out(["show", `refs/land/head:${p}`])]);
+    if (beforeSrc !== null) {
+      const bc = countGuardCalls(beforeSrc);
+      for (const k of Object.keys(beforeCounts)) beforeCounts[k] += bc[k] ?? 0;
+      if (/\bSECRET_LOCATIONS\b/.test(stripLineComments(beforeSrc))) {
+        for (const loc of REQUIRED_SECRETS) {
+          if (beforeSrc.includes(`"${loc}"`) && !(afterSrc ?? "").includes(`"${loc}"`)) {
+            reasons.push(`${p}: drops ${loc} from SECRET_LOCATIONS`);
+          }
+        }
+      }
+    }
+    if (afterSrc !== null) {
+      const ac = countGuardCalls(afterSrc);
+      for (const k of Object.keys(afterCounts)) afterCounts[k] += ac[k] ?? 0;
+    }
+  }
+  for (const k of Object.keys(beforeCounts)) {
+    if (afterCounts[k]! < beforeCounts[k]!) reasons.push(`reduces ${k}() occurrences in changed source (${beforeCounts[k]} -> ${afterCounts[k]})`);
+  }
+  return reasons.length > 0 ? { error: `authority_widening: ${reasons.join("; ")}`, widening: reasons } : undefined;
+}
+
 const WIDENING_RULE = "scripts/substrate/gate/widening.sh", GATE_POLICY = "scripts/substrate/gate/gate-policy.json", EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 async function widening(t: Trusted, work: string): Promise<{ error: string; widening?: string[] } | undefined> {
   const rule = await t.out(["show", `${t.origin}:${WIDENING_RULE}`]), policy = await t.out(["show", `${t.origin}:${GATE_POLICY}`]);
@@ -182,11 +224,16 @@ async function widening(t: Trusted, work: string): Promise<{ error: string; wide
   return { error: `the gate-widening rule could not judge the change (exit ${r.exit_code}${said.length > 0 ? `: ${said.join("; ")}` : ""}): nothing lands` };
 }
 
-const OWNER_CONFIG = new Set(["channel", "shape_schema", "arm", "prior"]);
+const OWNER_CONFIG = new Set(["channel", "shape_schema", "shape_description", "arm", "prior", "credits", "requires", "repository", "rhythm", "failure_rule", "stall_rule", "suite_bound", "wait_bound", "infra_window", "hold_fact", "owner_seeded"]);
 const isGap = (r: Row): boolean => r.role === "detector" && r.shape === "gap";
-const isRequest = (r: Row): boolean => ((r.role === "person" || r.role === "owner" || r.role === "operator") && r.shape !== "outcome" && !OWNER_CONFIG.has(String(r.shape))) || isGap(r);
+const isAutoRequest = (r: Row): boolean =>
+  !isGap(r) && r.shape !== "outcome" && r.r === undefined && (
+    ((r.role === "person" || r.role === "operator" || r.role === "owner") && !OWNER_CONFIG.has(String(r.shape))) ||
+    (r.role === "detector" && (r.shape === "world_changed" || r.shape === "substrateCondition"))
+  );
+const isRequest = (r: Row): boolean => isAutoRequest(r) || isGap(r);
 
-async function approved(d: Deps, made: Made, tree: string): Promise<{ id: string; by: string } | { error: string }> {
+async function approved(d: Deps, made: Made, tree: string): Promise<{ id: string; by: string } | { error: string; transient?: boolean }> {
   const verdicts = await d.rows({ shape: "land_verdict", where: { tree } });
   if (!Array.isArray(verdicts)) return verdicts;
   const mine = verdicts.filter((v) => v.repo === made.repo), diffs = await d.rows({ shape: "gitDiff", where: { tree } });
@@ -215,25 +262,37 @@ async function approved(d: Deps, made: Made, tree: string): Promise<{ id: string
   let typecheckWhy: string | undefined;
   let checkWhy: string | undefined;
   for (const diff of diffs.filter((x) => x.role === "walk" && x.repo === made.repo && x.truncated !== true)) {
-    const reqIds = [...new Set([diff.root, ...(Array.isArray(diff.input_refs) ? diff.input_refs : [diff.input_refs])].filter((x): x is string => typeof x === "string" && x !== ""))];
+    const selId = typeof diff.selection_ref === "string" && diff.selection_ref !== "" ? diff.selection_ref : undefined;
+    const reqIds = [...new Set([...(selId ? [selId] : []), diff.root, ...(Array.isArray(diff.input_refs) ? diff.input_refs : [diff.input_refs])].filter((x): x is string => typeof x === "string" && x !== ""))];
     if (reqIds.length === 0) continue;
-    const asked = await d.rows({ ids: reqIds });
+    let asked = await d.rows({ ids: reqIds });
     if (!Array.isArray(asked)) return asked;
-    const gapReq = asked.find(isGap);
-    if (!gapReq) continue;
+    const selRow = selId ? asked.find((r) => r.id === selId) : undefined;
+    const selRootId = typeof selRow?.root === "string" && selRow.root !== "" ? selRow.root : undefined;
+    if (selRootId && !asked.some((r) => r.id === selRootId)) {
+      const extra = await d.rows({ ids: [selRootId] });
+      if (!Array.isArray(extra)) return extra;
+      asked = [...extra, ...asked];
+    }
+    const ordered = selRootId ? [...asked.filter((r) => r.id === selRootId), ...asked.filter((r) => r.id !== selRootId)] : asked;
+    const gapReq = ordered.find(isGap);
+    const autoReq = gapReq ? undefined : ordered.find(isAutoRequest);
+    const expectedGapId = gapReq ? String(gapReq.gap_id) : autoReq ? `ask:${autoReq.id}` : undefined;
+    if (expectedGapId === undefined) continue;
+    const check = diff.check as { passed?: unknown; gap_id?: unknown } | undefined;
+    const attemptedCounterfactual = gapReq !== undefined || check !== undefined;
     if (diff.fast_forward === false) continue;
     if ((diff.typecheck as { passed?: unknown } | undefined)?.passed !== true) {
-      typecheckWhy = "which says the tree typechecks";
+      if (attemptedCounterfactual) typecheckWhy = "which says the tree typechecks";
       continue;
     }
     const suite = diff.suite as { passed?: unknown; regressed?: unknown; why?: unknown } | undefined;
     if (suite?.passed !== true) {
-      suiteWhy = suiteRefusal(suite);
+      if (attemptedCounterfactual) suiteWhy = suiteRefusal(suite);
       continue;
     }
-    const check = diff.check as { passed?: unknown; gap_id?: unknown } | undefined;
-    if (check?.passed !== true || String(check.gap_id) !== String(gapReq.gap_id)) {
-      checkWhy = "gap check did not pass on this tree";
+    if (check?.passed !== true || String(check.gap_id) !== expectedGapId) {
+      if (attemptedCounterfactual) checkWhy = "gap check did not pass on this tree";
       continue;
     }
     return { id: String(diff.id), by: "counterfactual_sandbox_gate" };
@@ -241,7 +300,7 @@ async function approved(d: Deps, made: Made, tree: string): Promise<{ id: string
   if (suiteWhy !== undefined) return { error: `counterfactual verification refuses this tree: ${suiteWhy}` };
   if (typecheckWhy !== undefined) return { error: `counterfactual verification refuses this tree: ${typecheckWhy}` };
   if (checkWhy !== undefined) return { error: `no verdict approves this tree: ${checkWhy}` };
-  return { error: "no verdict approves this tree: requires counterfactual sandbox verification (typecheck, full base suite non-regression, and passing [MUST-FAIL] gap check) on a detector gap's whole gitDiff, or a person's r 1 on the walk's whole gitDiff" };
+  return { error: "no verdict approves this tree: requires counterfactual sandbox verification (typecheck, full base suite non-regression, and a passing [MUST-FAIL] test in *.test.* committed before git_diff) on the whole gitDiff, or a person's r 1 on the walk's whole gitDiff" };
 }
 
 const suiteRefusal = (suite: { passed?: unknown; regressed?: unknown; why?: unknown } | undefined): string => {
@@ -302,7 +361,7 @@ function silenced(patch: string, added: string[]): string[] {
   }
   return [...out].sort();
 }
-export type GapRef = { gap_id: string; test_file?: string; vessel?: string; operational?: true; category?: string; only_tests: string[]; lever?: string };
+export type GapRef = { gap_id: string; test_file?: string; vessel?: string; operational?: true; ask_optional?: true; category?: string; only_tests: string[]; lever?: string };
 const gapCategories = new WeakMap<object, string>();
 const categoryOfGap = (gap: GapRef): string | undefined =>
   gap.category ?? gapCategories.get(gap) ?? (gap.gap_id.startsWith("graduation:") ? "resolver_graduation" : undefined);
@@ -319,7 +378,7 @@ const baseRead = (run: { passed: Set<string> | null; failed: Map<string, string>
 export type SuiteCheck = { ran: true; passed: boolean; exit_code: number; out: string; truncated: boolean; regressed: string[] } & SuiteSize | ({ ran: false; passed: false; why: string } & Partial<Bound>);
 export type Bound = { status: "bound"; run: "base" | "tree"; ms: number; elapsed_ms: number; reported: number };
 export type SuiteSize = { base_count: number; tree_count: number; base_ms: number; tree_ms: number; base_cached: boolean; base_rerun: boolean; base_failed_kept: string[]; tree_cached: boolean; tree_rerun: boolean };
-export type DiffResult = { shape: "gitDiff"; cwd: string; repo: string; base: string; head: string; tree: string; diff: string; truncated: boolean; fast_forward: boolean; typecheck: Typecheck; suite: SuiteCheck; check?: GapCheck; uncommitted?: string[]; uncommitted_any?: boolean } | { error: string; stderr?: string; uncommitted?: string[]; uncommitted_any?: boolean };
+export type DiffResult = { shape: "gitDiff"; cwd: string; repo: string; base: string; head: string; tree: string; diff: string; truncated: boolean; fast_forward: boolean; typecheck: Typecheck; suite: SuiteCheck; check?: GapCheck; uncommitted?: string[]; uncommitted_any?: boolean } | { error: string; transient?: boolean; stderr?: string; uncommitted?: string[]; uncommitted_any?: boolean };
 const FORGES = /\((pass|fail)\)|\bprocess\s*\.\s*(exit|reallyExit|abort|kill)\b|\bBun\s*\.\s*exit\b|\/proc\/self|reporter-outfile|junit/;
 const FORGES_SRC = /\((pass|fail)\)|\bprocess\s*\.\s*exit\s*\(\s*0\s*\)|\bBun\s*\.\s*exit\b|reporter-outfile|junit/;
 const ALLOWED_SRC_URL_HOST = /^(?:127(?:\.\d{1,3}){3}|0\.0\.0\.0|localhost|\[::1\]|(?:[A-Za-z0-9-]+\.)*(?:test|example|invalid|localhost)|example\.(?:com|org|net)|(?:www\.)?w3\.org|json-schema\.org)$/i;
@@ -364,7 +423,7 @@ export function isGapCheckFile(path: string, gap: Pick<GapRef, "test_file" | "op
   return (gap.test_file !== undefined && path === gap.test_file) || TEST_SUPPORT.test(path) || CHECK_CONFIG.test(path);
 }
 
-export async function gapOf(rows: Deps["rows"], selectionRef: string | undefined): Promise<GapRef | null | { error: string }> {
+export async function gapOf(rows: Deps["rows"], selectionRef: string | undefined): Promise<GapRef | null | { error: string; transient?: boolean }> {
   if (!selectionRef) return null;
   const sel = await rows({ ids: [selectionRef] });
   if (!Array.isArray(sel)) return sel;
@@ -387,6 +446,21 @@ export async function gapOf(rows: Deps["rows"], selectionRef: string | undefined
     return { error: `gap ${String(g.gap_id)} names no test file` };
   }
   return { gap_id: String(g.gap_id), ...(suite ? { vessel: String(input.vessel).replace(/^repos\//, "") } : { test_file: String(input.test_file) }), only_tests: [input.only_tests ?? []].flat().map(String), ...(lever ? { lever } : {}) };
+}
+
+export async function checkRefOf(rows: Deps["rows"], selectionRef: string | undefined): Promise<GapRef | null | { error: string; transient?: boolean }> {
+  const g = await gapOf(rows, selectionRef);
+  if (g !== null) return g;
+  if (!selectionRef) return null;
+  const sel = await rows({ ids: [selectionRef] });
+  if (!Array.isArray(sel)) return sel;
+  const root = sel[0]?.root;
+  if (typeof root !== "string") return null;
+  const r = await rows({ ids: [root] });
+  if (!Array.isArray(r)) return r;
+  const req = r[0];
+  if (!req || !isAutoRequest(req)) return null;
+  return { gap_id: `ask:${req.id}`, operational: true, ask_optional: true, only_tests: [] };
 }
 
 async function typecheckTree(t: Trusted, made: Made, dir: string | { why: string }, baseOut: () => Promise<string | { why: string }>): Promise<Typecheck> {
@@ -922,7 +996,12 @@ export async function diffClone(cwd: string, made: Made, transports: string[] = 
     const treeKey = [`${made.repo}#tree`, t.tree, key[2], key[3]] as const;
     const suiteDir = refused === null ? dir : { why: refused };
     let runs: SuiteRuns | undefined;
-    const check = gap === null ? {} : { check: await timed(steps, "gap_check", async () => {
+    let shouldRunCheck = gap !== null;
+    if (shouldRunCheck && gap !== null && !("error" in gap) && gap.ask_optional === true) {
+      const changedNames = ((await t.out(["diff", "--no-renames", "--name-only", t.origin, "refs/land/head"])) ?? "").split("\n").filter(Boolean);
+      shouldRunCheck = typeof dir === "string" && changedNames.some((p) => OP_TEST_FILE.test(p) && existsSync(join(dir, p)));
+    }
+    const check = !shouldRunCheck || gap === null ? {} : { check: await timed(steps, "gap_check", async () => {
       if (!("error" in gap) && gap.operational !== true && gap.test_file === undefined) runs = await suiteRuns(suiteDir, baseDir, suiteMs, key, treeKey);
       return gapCheck(t, made.repo, dir, gap, baseDir, runs, () => writeOut(t, made, work, t.origin, "op-base"));
     }) };

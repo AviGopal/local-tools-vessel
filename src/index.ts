@@ -18,7 +18,7 @@ import { reclaimWalkTrees } from "./walk-trees-reclaim.js";
 import { detect } from "./walk-failure-detect.js";
 import { traceCompile } from "./trace-compile.js";
 import { posteriorDriftCheck } from "./posterior-drift.js";
-import { diffMade, gapCheckAt, gapOf, isGapCheckFile, landClone, recheckGap } from "./git-land.js";
+import { checkRefOf, diffMade, gapCheckAt, gapOf, isGapCheckFile, landClone, recheckGap } from "./git-land.js";
 import { madeClone, readRows } from "./walk-rows.js";
 import { behind, cloneOf, editedClone } from "./clone-freshness.js";
 import { cmdRef, openShProbe } from "./sh-instrument.js";
@@ -86,6 +86,13 @@ exit $__rc
 }
 
 const refusal = (message: string): Error => Object.assign(new Error(message), { status: 422 });
+const transientErr = (message: string): Error => Object.assign(new Error(message), { status: 503 });
+const throwIfTransient = <T>(v: T): T => {
+  if (v && typeof v === "object" && "error" in v && (v as { transient?: unknown }).transient === true) {
+    throw transientErr(String((v as { error: unknown }).error));
+  }
+  return v;
+};
 const refusedOrError = (e: unknown): { error: string } => { if (typeof (e as { status?: unknown } | null)?.status === "number") throw e; return { error: (e as Error).message }; };
 const readPath = (rawPath: string | undefined): string | undefined => {
   let path: string | undefined | null;
@@ -275,11 +282,13 @@ const gitStatus: ResolverHandler = async (ctx) => {
 const gitDiff: ResolverHandler = async (ctx) => {
   const cwd = pstr(ctx, "cwd");
   if (cwd) {
-    const made = await madeClone(resolvePath(DEFAULT_CWD, cwd)).catch(() => null);
-    if (made && !("error" in made)) {
-      const gap = await gapOf(readRows, pstr(ctx, "selection_ref")).catch((e) => ({ error: String(e) }));
-      return diffMade(made, gap).catch(refusedOrError);
+    const resolved = resolvePath(DEFAULT_CWD, cwd);
+    const made = throwIfTransient(await madeClone(resolved));
+    if (!("error" in made)) {
+      const gap = throwIfTransient(await checkRefOf(readRows, pstr(ctx, "selection_ref")).catch((e) => ({ error: String(e) })));
+      return diffMade(made, gap).then(throwIfTransient).catch(refusedOrError);
     }
+    if (cloneOf({ cwd: resolved }, process.env) !== null) return made;
   }
   const staged = (ctx.body as Record<string, unknown>)?.staged === true;
   return sh(staged ? "git diff --staged" : "git diff", cwd).then(r => ({ shape: "gitDiff", ...(cwd ? { cwd } : {}), ...r })).catch(refusedOrError);
@@ -297,7 +306,7 @@ const gitCommit: ResolverHandler = async (ctx) => {
     return { error: reason, cwd: cwd ?? DEFAULT_CWD };
   }
   const id = pstr(ctx, "execution_id");
-  return commitInClone(resolvePath(DEFAULT_CWD, cwd ?? "."), message, id ? { SUBSTRATE_EXECUTION_ID: id } : undefined, (c) => madeClone(c)).catch(refusedOrError);
+  return commitInClone(resolvePath(DEFAULT_CWD, cwd ?? "."), message, id ? { SUBSTRATE_EXECUTION_ID: id } : undefined, (c) => madeClone(c)).then(throwIfTransient).catch(refusedOrError);
 };
 
 const pointerOf = (ctx: { body?: unknown }): Record<string, unknown> => {
@@ -314,7 +323,7 @@ const gitLand: ResolverHandler = async (ctx) => {
   if (!cwd) return { error: "cwd is required" };
   runDir(cwd);
   const callId = pstr(ctx, "call_id");
-  const out = await landClone(resolvePath(DEFAULT_CWD, cwd), { find: (c) => madeClone(c) }).catch(refusedOrError);
+  const out = await landClone(resolvePath(DEFAULT_CWD, cwd), { find: (c) => madeClone(c) }).then(throwIfTransient).catch(refusedOrError);
   if (callId && out && typeof out === "object" && "shape" in out && out.shape === "gitLand") return { ...out, call_id: callId };
   return out;
 };
@@ -322,7 +331,7 @@ const gitLand: ResolverHandler = async (ctx) => {
 const gapRecheck: ResolverHandler = async (ctx) => {
   const callId = pstr(ctx, "call_id");
   if (!callId) return { error: "call_id is required" };
-  return recheckGap(callId, pstr(ctx, "selection_ref")).catch(refusedOrError);
+  return recheckGap(callId, pstr(ctx, "selection_ref")).then(throwIfTransient).catch(refusedOrError);
 };
 
 export const gapCheckVia = (opts: Parameters<typeof gapCheckAt>[1] = {}): ResolverHandler => async (ctx) => {

@@ -1,7 +1,8 @@
 // Walk change-clone and row queries read from records via discovery under METABOB_API_KEY.
 export type Made = { cwd: string; repo: string; branch: string; base: string; super_base: string; origin_url: string };
 export type Row = { id: string; shape?: string; role?: string; pointer_type?: string; phase?: string; output?: Record<string, unknown>; [k: string]: unknown };
-export type Query = { shape?: string; where?: Record<string, unknown>; ids?: string[]; refs_to?: string; after_seq?: number; has?: string; limit?: number; stored?: boolean };
+export type Query = { shape?: string; where?: Record<string, unknown>; ids?: string[]; call_ids?: string[]; refs_to?: string; after_seq?: number; has?: string; limit?: number; stored?: boolean };
+export type RecordsErr = { error: string; transient?: true };
 
 export const writeRecord = async (row: Record<string, unknown>, writer: string, role: string): Promise<boolean> => {
   const discovery = process.env.DISCOVERY_ENDPOINT?.trim();
@@ -19,7 +20,7 @@ export const writeRecord = async (row: Record<string, unknown>, writer: string, 
   } catch { return false; }
 };
 
-export const resolveRecords = async (pointer: Record<string, unknown>): Promise<{ ok: true; body: unknown } | { error: string }> => {
+export const resolveRecords = async (pointer: Record<string, unknown>): Promise<{ ok: true; body: unknown } | RecordsErr> => {
   const discovery = process.env.DISCOVERY_ENDPOINT?.trim();
   if (!discovery) return { error: "no discovery endpoint is configured: the walk's rows cannot be read" };
   const key = process.env.METABOB_API_KEY ?? "";
@@ -30,32 +31,37 @@ export const resolveRecords = async (pointer: Record<string, unknown>): Promise<
       body: JSON.stringify({ pointer: { type: "record_read", ...pointer } }),
       signal: AbortSignal.timeout(15_000),
     });
-    if (!r.ok) return { error: `records answered ${r.status}` };
+    if (!r.ok) return { error: `records answered ${r.status}`, ...(r.status >= 500 || r.status === 408 || r.status === 429 ? { transient: true as const } : {}) };
     return { ok: true, body: (await r.json()) as unknown };
   } catch (e) {
-    return { error: `records could not be read: ${(e as Error).name}` };
+    return { error: `records could not be read: ${(e as Error).name}`, transient: true };
   }
 };
 
-export const readRows = async (q: Query): Promise<Row[] | { error: string }> => {
+export const readRows = async (q: Query): Promise<Row[] | RecordsErr> => {
   const r = await resolveRecords(q);
-  if ("error" in r) return { error: `${r.error} (${q.shape ?? "the"} rows)` };
+  if ("error" in r) return { error: `${r.error} (${q.shape ?? "the"} rows)`, ...(r.transient ? { transient: true as const } : {}) };
   const rows = Array.isArray(r.body) ? r.body : (r.body as { content?: unknown })?.content;
   return Array.isArray(rows) ? (rows as Row[]) : { error: `records answered no list for ${q.shape ?? "the"} rows` };
 };
 
-export async function endedCalls(pointerType: string): Promise<Row[] | { error: string }> {
-  const [started, ended] = await Promise.all([
-    readRows({ shape: "hop", where: { pointer_type: pointerType, phase: "started" } }),
-    readRows({ shape: "hop", where: { phase: "ended" } }),
-  ]);
+export async function endedCalls(pointerType: string): Promise<Row[] | RecordsErr> {
+  const started = await readRows({ shape: "hop", where: { pointer_type: pointerType, phase: "started" } });
   if (!Array.isArray(started)) return started;
-  if (!Array.isArray(ended)) return ended;
   const calls = new Set(started.filter((h) => h.role === "walk").map((h) => String(h.call_id)));
-  return ended.filter((h) => h.role === "walk" && (h.pointer_type === pointerType || (h.pointer_type === undefined && calls.has(String(h.call_id)))));
+  const [byCalls, byType] = await Promise.all([
+    calls.size > 0 ? readRows({ shape: "hop", where: { phase: "ended" }, call_ids: [...calls] }) : Promise.resolve([] as Row[]),
+    readRows({ shape: "hop", where: { pointer_type: pointerType, phase: "ended" } }),
+  ]);
+  if (!Array.isArray(byCalls)) return byCalls;
+  if (!Array.isArray(byType)) return byType;
+  return [
+    ...byCalls.filter((h) => h.role === "walk" && h.pointer_type === undefined && calls.has(String(h.call_id))),
+    ...byType.filter((h) => h.role === "walk" && h.pointer_type === pointerType),
+  ];
 }
 
-export async function madeClone(cwd: string): Promise<Made | { error: string }> {
+export async function madeClone(cwd: string): Promise<Made | RecordsErr> {
   const [made, moves] = await Promise.all([endedCalls("git_worktree"), readRows({ shape: "gitWorktree", where: { cwd } })]);
   if (!Array.isArray(made)) return made;
   if (!Array.isArray(moves)) return moves;

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { agentShellEnv } from "./agent-shell-env.js";
 import { redactSecrets } from "./script-runner.js";
 import { agentShellSpawn } from "./shell-privilege.js";
-import { type Made, madeClone } from "./walk-rows.js";
+import { type Made, type RecordsErr, madeClone } from "./walk-rows.js";
 import { containmentZones, parseScope, SCOPE_REL, scopeEntryFor } from "./write-containment.js";
 import { runBounded } from "./bounded-run.js";
 
@@ -130,7 +130,7 @@ function systemHooksDir(): string | null {
 
 export type CommitResult =
   | { shape: "gitCommitResult"; sha: string; tree: string; committed_tree: string; base: string; cwd: string; changed: string[]; scan: "ran" | "skipped" }
-  | { error: string; stderr?: string; stderr_withheld?: string; exit_code?: number; head?: string; out_of_reach?: string[]; unserved?: string };
+  | { error: string; transient?: boolean; stderr?: string; stderr_withheld?: string; exit_code?: number; head?: string; out_of_reach?: string[]; unserved?: string };
 
 const TAIL = 2000;
 const SCAN_MS = 60_000;
@@ -186,7 +186,7 @@ export async function refusedSaying(c: Run, superDir: string, made: Made, scanne
 
 export async function commitInClone(
   cwd: string, message: string, extraEnv?: Record<string, string>,
-  find: (cwd: string) => Promise<Made | { error: string }> = madeClone,
+  find: (cwd: string) => Promise<Made | RecordsErr> = madeClone,
   scanner: string | null = Bun.which("gitleaks", { PATH: process.env.PATH ?? "" }),
 ): Promise<CommitResult> {
   const made = await find(cwd);

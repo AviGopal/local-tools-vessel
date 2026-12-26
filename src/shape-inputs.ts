@@ -114,15 +114,15 @@ export const SHAPE_DESCRIPTIONS: Record<string, string> = {
   git_status: "Lists a repository's changed files (git status --porcelain).",
   git_diff: "For a clone git_worktree made, shows only its committed change against origin's branch: an edit is not in " +
     "it until git_commit commits it, so to see an edit, commit it first. Answers repo, base, head and tree: the tree a " +
-    "land_verdict names; and typecheck, whether that exact tree typechecks (ran, passed, and what the compiler said; " +
+    "land_verdict names; typecheck, whether that exact tree typechecks (ran, passed, and what the compiler said; " +
     "checked false with ran false and no passed when no project could be compiled on this node, which says nothing of the " +
-    "change); and uncommitted, the paths the clone holds changed but not committed, which are not in that change " +
+    "change); suite (full base suite non-regression) and check (counterfactual [MUST-FAIL] test verification when *.test.* is in the committed diff); and uncommitted, the paths the clone holds changed but not committed, which are not in that change " +
     "(git_commit commits them), and uncommitted_any, true when it holds any such path and false when none (both absent " +
     "when the clone could not be read). For a repository that is not such a clone, shows its unstaged changes (git diff).",
   git_commit: "Commits every change in a clone git_worktree made, checked by the super-repo's hooks as of its making; " +
     "answers the sha, tree and changed paths and scan (whether the secrets scan ran); a change touching a path the " +
     "USER's protected list names is refused, naming them (out_of_reach).",
-  git_land: "Pushes a committed change from a clone git_worktree made to its origin's branch, only when counterfactually verified on a detector gap's whole gitDiff (typecheck, full base suite non-regression, and passing [MUST-FAIL] gap check) or approved by a person's r 1 on the walk's whole gitDiff, the secrets scan is clean, and it fast-forwards; answers what landed, or why not.",
+  git_land: "Pushes a committed change from a clone git_worktree made to its origin's branch, only when counterfactually verified on the whole gitDiff (typecheck, full base suite non-regression, and a passing [MUST-FAIL] test in *.test.* committed before git_diff) or approved by a person's r 1 on the walk's whole gitDiff, the secrets scan is clean, and it fast-forwards; answers what landed, or why not.",
   git_worktree: "Gives a new clone of a repository for one change, at this node's current copy of it; every call makes " +
     "another; answers cwd (where to read, edit and commit), branch (where a landing goes), base, super_base " +
     "and origin_url.",
