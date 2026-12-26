@@ -282,13 +282,15 @@ const gitStatus: ResolverHandler = async (ctx) => {
 const gitDiff: ResolverHandler = async (ctx) => {
   const cwd = pstr(ctx, "cwd");
   if (cwd) {
+    runDir(cwd);
     const resolved = resolvePath(DEFAULT_CWD, cwd);
-    const made = throwIfTransient(await madeClone(resolved));
+    const isWalkClone = cloneOf({ cwd: resolved }, process.env) !== null;
+    const made = await madeClone(resolved);
     if (!("error" in made)) {
       const gap = throwIfTransient(await checkRefOf(readRows, pstr(ctx, "selection_ref")).catch((e) => ({ error: String(e) })));
       return diffMade(made, gap).then(throwIfTransient).catch(refusedOrError);
     }
-    if (cloneOf({ cwd: resolved }, process.env) !== null) return made;
+    if (isWalkClone) return throwIfTransient(made);
   }
   const staged = (ctx.body as Record<string, unknown>)?.staged === true;
   return sh(staged ? "git diff --staged" : "git diff", cwd).then(r => ({ shape: "gitDiff", ...(cwd ? { cwd } : {}), ...r })).catch(refusedOrError);
